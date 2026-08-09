@@ -29,8 +29,8 @@ def test_ingest_source_task_delegates_to_ingestion_service():
             await db.commit()
             source = Source(
                 partner_id=partner.id,
-                platform=Platform.INSTAGRAM,
-                profile_url="https://www.instagram.com/acme/",
+                platform=Platform.TIKTOK,
+                profile_url="https://www.tiktok.com/@acme",
                 is_active=True,
             )
             db.add(source)
@@ -43,8 +43,8 @@ def test_ingest_source_task_delegates_to_ingestion_service():
     # loop) doesn't try to reuse a pooled connection tied to a dead loop.
     asyncio.run(app_engine.dispose())
     try:
-        # No real Instagram integration exists yet, so the task must
-        # surface the same controlled error the API does, not fake data.
+        # No real TikTok integration exists yet, so the task must surface
+        # the same controlled error the API does, not fake data.
         with pytest.raises(HTTPException) as exc_info:
             ingest_source_task.run(source_id)
         assert exc_info.value.status_code == 501

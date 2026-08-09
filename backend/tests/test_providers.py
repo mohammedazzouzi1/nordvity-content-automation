@@ -15,6 +15,11 @@ PLATFORM_PROVIDERS = {
     Platform.FACEBOOK: (FacebookProvider, "https://facebook.com/AcmePage"),
 }
 
+# Instagram now has a real discover_videos/fetch_source_metadata
+# integration (see test_instagram_provider.py) — these two platforms still
+# don't, so the generic "not implemented" tests below only cover them.
+NOT_YET_IMPLEMENTED_PLATFORMS = [Platform.TIKTOK, Platform.FACEBOOK]
+
 
 @pytest.mark.parametrize("platform", list(Platform))
 def test_registry_returns_correct_provider_type(platform):
@@ -47,14 +52,14 @@ def test_provider_validate_source_rejects_bad_url(platform):
         provider.validate_source("not-a-url")
 
 
-@pytest.mark.parametrize("platform", list(Platform))
+@pytest.mark.parametrize("platform", NOT_YET_IMPLEMENTED_PLATFORMS)
 async def test_provider_discover_videos_not_implemented(platform):
     provider = get_provider(platform)
     with pytest.raises(ProviderNotImplementedError):
         await provider.discover_videos(source=None)
 
 
-@pytest.mark.parametrize("platform", list(Platform))
+@pytest.mark.parametrize("platform", NOT_YET_IMPLEMENTED_PLATFORMS)
 async def test_provider_fetch_source_metadata_not_implemented(platform):
     provider = get_provider(platform)
     with pytest.raises(ProviderNotImplementedError):

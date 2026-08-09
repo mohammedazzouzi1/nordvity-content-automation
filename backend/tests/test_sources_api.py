@@ -145,13 +145,14 @@ def test_ingest_inactive_source_returns_409(db_session) -> None:
 
 
 def test_ingest_active_source_returns_501_not_implemented(db_session) -> None:
-    """No real platform integration exists yet, so ingestion must return a
-    clear, controlled response rather than fake data."""
+    """No real TikTok integration exists yet, so ingestion must return a
+    clear, controlled response rather than fake data. (Instagram now has a
+    real integration — see test_instagram_api.py.)"""
     with TestClient(app) as client:
         partner_id = _create_partner(client)
         create_response = client.post(
             f"/api/v1/partners/{partner_id}/sources",
-            json={"platform": "instagram", "profile_url": "https://instagram.com/acme"},
+            json={"platform": "tiktok", "profile_url": "https://www.tiktok.com/@acme"},
         )
         source_id = create_response.json()["id"]
 

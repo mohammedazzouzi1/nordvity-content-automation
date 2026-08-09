@@ -1,11 +1,12 @@
 """Tests for the ingestion service: discovery orchestration, deduplication,
 and error handling.
 
-Since no real platform integration exists, orchestration is exercised with
-an in-test fake provider (not shipped in application code) injected via
-`ingestion_service.ingest_source(..., provider=...)`. The wiring to the
-real, registered providers is covered separately (see
-`test_real_provider_not_implemented_returns_501`).
+Orchestration is exercised with an in-test fake provider (not shipped in
+application code) injected via `ingestion_service.ingest_source(...,
+provider=...)`. The wiring to the real, registered providers is covered
+separately: TikTok/Facebook still have no real integration (see
+`test_real_provider_not_implemented_returns_501`); Instagram now does
+(see test_instagram_ingestion.py).
 """
 from datetime import datetime, timezone
 
@@ -44,14 +45,14 @@ class FakeProvider(SocialProvider):
         raise ProviderNotImplementedError("not used in these tests")
 
 
-async def _make_source(db_session) -> Source:
+async def _make_source(db_session, platform: Platform = Platform.INSTAGRAM) -> Source:
     partner = Partner(name="Ingestion Test Partner")
     db_session.add(partner)
     await db_session.commit()
 
     source = Source(
         partner_id=partner.id,
-        platform=Platform.INSTAGRAM,
+        platform=platform,
         profile_url="https://www.instagram.com/acmehandle/",
         is_active=True,
     )
@@ -191,8 +192,10 @@ async def test_ingest_inactive_source_returns_409(db_session):
 
 
 async def test_real_provider_not_implemented_returns_501(db_session):
-    """Exercises the actual registry-wired path (no fake provider)."""
-    source = await _make_source(db_session)
+    """Exercises the actual registry-wired path (no fake provider), for a
+    platform with no real integration yet. Instagram now has a real
+    integration (see test_instagram_ingestion.py) so this uses TikTok."""
+    source = await _make_source(db_session, platform=Platform.TIKTOK)
 
     with pytest.raises(HTTPException) as exc_info:
         await ingestion_service.ingest_source(db_session, source.id)

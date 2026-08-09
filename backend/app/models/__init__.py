@@ -1,0 +1,8 @@
+"""Central model import mechanism so Alembic metadata includes every model."""
+from app.models.partner import Partner
+from app.models.processing_job import ProcessingJob
+from app.models.publication import Publication
+from app.models.source import Source
+from app.models.video import Video
+
+__all__ = ["Partner", "Source", "Video", "ProcessingJob", "Publication"]

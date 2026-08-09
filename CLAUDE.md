@@ -23,8 +23,9 @@ Monorepo with a decoupled backend/frontend:
 ## Stack
 
 - Backend: Python 3.12+, FastAPI, Pydantic, Uvicorn, pytest
+- Database: PostgreSQL, SQLAlchemy 2.x (async, asyncpg), Alembic
 - Frontend: Next.js, TypeScript, Tailwind CSS
-- Data: PostgreSQL, Redis
+- Cache/Queue: Redis
 - Infra (local): Docker Compose
 
 ## Directory Structure
@@ -33,15 +34,19 @@ Monorepo with a decoupled backend/frontend:
 /
 ├── backend/
 │   ├── app/
-│   │   ├── api/        # route definitions
-│   │   ├── core/        # config, settings
-│   │   ├── models/       # DB models (not yet implemented)
-│   │   ├── schemas/      # Pydantic request/response schemas
-│   │   ├── services/     # business logic
-│   │   ├── providers/    # external integrations (social, AI, etc.)
-│   │   ├── workers/      # background/async job definitions
-│   │   ├── storage/       # storage access layer
-│   │   └── main.py       # FastAPI app entry point
+│   │   ├── api/            # route definitions (health, partners)
+│   │   ├── core/            # config, settings
+│   │   ├── db/               # SQLAlchemy declarative base, async engine/session, get_db
+│   │   ├── models/            # SQLAlchemy models + enums (Partner, Source, Video, ProcessingJob, Publication)
+│   │   ├── schemas/            # Pydantic request/response schemas
+│   │   ├── repositories/        # data-access functions per model
+│   │   ├── services/             # business logic, called from API routes
+│   │   ├── providers/             # external integrations (social, AI, etc.) — not yet implemented
+│   │   ├── workers/                # background/async job definitions
+│   │   ├── storage/                 # storage access layer
+│   │   └── main.py                  # FastAPI app entry point
+│   ├── alembic/                      # migration environment + versions/
+│   ├── alembic.ini
 │   ├── tests/
 │   └── requirements.txt
 ├── frontend/              # Next.js + TypeScript + Tailwind app
@@ -80,13 +85,28 @@ Full stack (Docker):
 docker compose up --build
 ```
 
+Database migrations (from `backend/`, with `DATABASE_URL` set — the compose
+service reads it from `.env`; running from the host, point it at
+`localhost` instead of the `postgres` service name):
+
+```bash
+alembic upgrade head       # apply all migrations
+alembic downgrade -1        # roll back one revision
+alembic revision --autogenerate -m "message"   # generate a new migration
+```
+
 ## Testing Commands
 
-Backend:
+Backend (runs against real PostgreSQL, never SQLite — see
+`backend/tests/conftest.py`; a dedicated `<db>_test` database is created and
+migrated automatically):
 
 ```bash
 cd backend
 pytest
+# or, against the Docker Postgres service:
+docker compose up -d postgres
+docker compose exec backend pytest
 ```
 
 Frontend:
@@ -128,13 +148,20 @@ Rules:
 
 ## Current Milestone / Status
 
-**Milestone 1 — Project Bootstrap** (this branch: `feature/project-bootstrap`)
+**Milestone 3 — Database Foundation** (branch: `feature/database-foundation`)
 
-- Monorepo structure established.
-- FastAPI backend boots with a single `GET /health` endpoint.
-- Next.js frontend boots with a placeholder landing page.
-- `docker-compose.yml` defines backend, frontend, postgres, redis, and worker
-  services (worker is a no-op placeholder).
-- No database models, API endpoints, authentication, scraping, downloading,
-  video processing, publishing, AI, or analytics have been implemented yet.
-  These are scoped to future milestones.
+- Milestone 1 (project bootstrap) and Milestone 2 (Docker infrastructure)
+  are complete and merged into `develop`.
+- Async SQLAlchemy 2.x database layer (`app/db/`), backed by PostgreSQL via
+  asyncpg, with Alembic migrations as the source of truth for schema.
+- Core models: `Partner`, `Source`, `Video`, `ProcessingJob`, `Publication`,
+  covering the conceptual workflow (partner → source → video →
+  processing/publication) without implementing any of it.
+- `GET /health/db` added alongside the existing `GET /health`.
+- Minimal repository/service layer and `POST/GET /api/v1/partners`,
+  `GET /api/v1/partners/{id}`, `POST /api/v1/partners/{id}/sources`
+  endpoints exist only to verify the database foundation end-to-end — not a
+  full CRUD API.
+- No authentication, scraping, downloading, video processing, publishing,
+  AI, or analytics have been implemented yet. These are scoped to future
+  milestones.

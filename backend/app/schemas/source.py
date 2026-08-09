@@ -25,3 +25,16 @@ class SourceRead(SourceBase):
     is_active: bool
     created_at: datetime
     updated_at: datetime
+
+
+class SourceUpdate(BaseModel):
+    """All fields optional — only provided fields are updated.
+
+    `platform` is intentionally not updatable: changing a source's platform
+    changes which provider owns it, which is effectively a different
+    source. Create a new source instead.
+    """
+
+    profile_url: str | None = None
+    external_id: str | None = None
+    is_active: bool | None = None

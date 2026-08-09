@@ -10,13 +10,17 @@ platforms, with AI assistance along the way.
 
 **MVP under active development.** Completed so far: project bootstrap
 (Milestone 1), local Docker infrastructure (Milestone 2), a database
-foundation (Milestone 3), and a social sources & content ingestion
-foundation (Milestone 4) — source management, a provider abstraction for
-Instagram/TikTok/Facebook, URL validation/normalization, and a discovery
-service that persists deduplicated `Video` rows. **No real scraping,
-downloading, video processing, or publishing has been implemented yet** —
-see "Social Sources & Content Ingestion" below for exactly what that means.
-No authentication, AI, or analytics either.
+foundation (Milestone 3), a social sources & content ingestion foundation
+(Milestone 4), and real Instagram content discovery (Milestone 5) — source
+management, a provider abstraction for Instagram/TikTok/Facebook, URL
+validation/normalization, a discovery service that persists deduplicated
+`Video` rows, and a real (scope-limited) Instagram integration via Meta's
+Business Discovery API. **No downloading, video processing, or publishing
+has been implemented yet, and TikTok/Facebook discovery is still not
+implemented** — see "Social Sources & Content Ingestion" below for exactly
+what that means, including an important limitation on which Instagram
+accounts are actually discoverable. No authentication, AI, or analytics
+either.
 
 ## Architecture Overview
 
@@ -55,7 +59,7 @@ Local development is orchestrated with Docker Compose.
 │   │   ├── repositories/          # data-access functions per model
 │   │   ├── services/               # business logic (validation, orchestration)
 │   │   ├── providers/               # social platform provider abstraction
-│   │   │   └── social/               # base contract + instagram/tiktok/facebook + registry
+│   │   │   └── social/               # base contract + instagram/tiktok/facebook + registry + instagram_client (Business Discovery HTTP adapter)
 │   │   ├── workers/                  # background jobs / Celery tasks
 │   │   ├── storage/                   # storage access layer
 │   │   └── main.py                    # app entry point
@@ -191,6 +195,10 @@ docker compose up -d postgres
 docker compose exec backend pytest
 ```
 
+The default run excludes opt-in `integration` tests (e.g. the live
+Instagram check — see "Social Sources & Content Ingestion" below), which
+require real credentials and are never run automatically.
+
 Frontend (build check):
 
 ```bash
@@ -242,8 +250,7 @@ alembic revision --autogenerate -m "message"   # generate a new migration
 ## Social Sources & Content Ingestion
 
 **Conceptual workflow:** `Partner → Source → discover videos → download →
-filter/process → publish`. Milestone 4 builds the foundation for the
-"discover videos" step only.
+filter/process → publish`. Milestones 4–5 build the "discover videos" step.
 
 **Provider abstraction** (`backend/app/providers/social/`) — a
 `SocialProvider` contract (`validate_source`, `fetch_source_metadata`,
@@ -255,13 +262,72 @@ are shaped — API routes never talk to providers or the database directly
 
 **What's real vs. not, per provider:**
 
-| Capability | Status |
-|---|---|
-| Source URL validation/normalization | ✅ Implemented and tested for all 3 platforms |
-| `discover_videos` / `fetch_source_metadata` / `fetch_video_metadata` | ❌ Raise `ProviderNotImplementedError` — no real platform integration exists yet |
+| Capability | Instagram | TikTok / Facebook |
+|---|---|---|
+| Source URL validation/normalization | ✅ | ✅ |
+| `discover_videos` | ✅ (scope-limited — see below) | ❌ `ProviderNotImplementedError` |
+| `fetch_source_metadata` | ✅ (scope-limited — see below) | ❌ `ProviderNotImplementedError` |
+| `fetch_video_metadata` | ❌ *(no supported API path — see below)* | ❌ `ProviderNotImplementedError` |
 
-Calling `POST /api/v1/sources/{id}/ingest` against any real source today
-returns **`501 Not Implemented`** with a clear message — never fake data.
+### Instagram: what's actually discoverable
+
+Instagram discovery uses Meta's **Business Discovery API**
+(`backend/app/providers/social/instagram_client.py`), which lets our own
+connected Instagram professional account look up another account's public
+data by username, **without that account authorizing our app**. This is
+real and works — but only under real, non-negotiable platform limits:
+
+- **Only public Business or Creator Instagram accounts are discoverable.**
+  Personal (regular) public accounts have **no official discovery API at
+  all** — Meta's platform simply doesn't expose one. Ingesting a Source
+  pointing at a personal account fails with a clear `422` error
+  (`ProviderAccountIneligibleError`) — it does not silently return nothing
+  or fake data.
+- A single media object cannot be fetched directly for an account we don't
+  own (`fetch_video_metadata` has no supported implementation and always
+  raises `ProviderNotImplementedError`, citing this) — only the bulk
+  `discover_videos` path (Business Discovery's nested media expansion)
+  works.
+- Only `media_type == "VIDEO"` items are treated as videos. Images and
+  carousel albums are ignored (not counted as failures) — we can't
+  reliably tell whether a carousel contains video children at this API
+  depth, so we don't guess.
+- Pagination is bounded (`page_size`/`max_pages`, safe defaults), never
+  unbounded.
+
+**Put plainly: arbitrary public-account discovery is NOT implemented,
+because the authorized API does not provide that capability under the
+configured access model.** Only public Business/Creator accounts are
+reachable. Building broader discovery would require unauthorized
+scraping, which this project does not do.
+
+**Configuration** — required to ingest any Instagram source (see
+`.env.example`):
+
+```
+INSTAGRAM_ACCESS_TOKEN=            # our own connected IG account's access token
+INSTAGRAM_BUSINESS_ACCOUNT_ID=     # our own connected IG account's user ID
+INSTAGRAM_API_VERSION=v21.0        # Graph API version (override if Meta deprecates this one)
+```
+
+Both must be obtained out-of-band via Meta's Facebook Login for Business
+setup — this app does not perform that OAuth flow. Without both set,
+ingesting an Instagram source fails with a controlled `500` configuration
+error, never silently no-ops.
+
+**Error mapping** (`backend/app/services/ingestion_service.py`):
+
+| Condition | HTTP status |
+|---|---|
+| Source/Partner not found | 404 |
+| Source inactive | 409 |
+| Invalid source URL | 422 |
+| Account not eligible for discovery (e.g. personal account) | 422 |
+| Our own credentials missing | 500 |
+| Instagram rejected our credentials (invalid/expired token, permission denied) | 502 |
+| Malformed upstream data | 502 |
+| Rate limited / temporary upstream outage | 503 |
+| No real integration for this platform (TikTok/Facebook) | 501 |
 
 **URL normalization** (`backend/app/services/url_normalization.py`) — pure,
 framework-independent validation for Instagram/TikTok/Facebook profile
@@ -272,11 +338,10 @@ pages) with a specific error rather than guessing.
 **Ingestion service** (`backend/app/services/ingestion_service.py`)
 orchestrates: load Source → resolve provider → require `is_active` →
 `discover_videos` → deduplicate against existing `Video` rows
-(`source_id + external_id`, enforced at the database level too) → persist
-new videos → return a summary (`discovered`/`created`/`duplicates`/`failed`
-counts). This orchestration is fully tested using an in-test fake provider
-(never shipped in application code) so dedup/error-handling logic doesn't
-depend on a real platform integration existing.
+(`source_id + external_id`, enforced at the database level too, with an
+`IntegrityError` safety net for races) → persist new videos → return a
+summary (`discovered`/`created`/`duplicates`/`failed` counts). Repeated
+ingestion of the same content is idempotent — it never creates duplicates.
 
 **Background jobs:** `app/workers/ingestion_tasks.py` adds a minimal Celery
 task (`app.workers.ingest_source`) wrapping the ingestion service, since
@@ -284,6 +349,17 @@ Redis/Celery infrastructure already exists from Milestone 2. It is **not**
 wired into the API yet — `POST /sources/{id}/ingest` still runs
 synchronously. The task is the extension point for a future
 scheduler/async execution milestone.
+
+**Testing:** all normal tests mock HTTP at the transport level
+(`httpx.MockTransport`) — nothing depends on Instagram being online. A
+real, opt-in, credential-gated live check exists for manual verification
+only:
+
+```bash
+# Never runs as part of a normal `pytest` run (excluded by pytest.ini).
+INSTAGRAM_ACCESS_TOKEN=... INSTAGRAM_BUSINESS_ACCOUNT_ID=... INSTAGRAM_LIVE_TEST_USERNAME=... \
+  pytest -m integration tests/test_instagram_live.py
+```
 
 ## Git Workflow
 

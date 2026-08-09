@@ -34,11 +34,38 @@ class ProviderNotImplementedError(ProviderError):
 
 
 class ProviderUnavailableError(ProviderError):
-    """Raised when a provider cannot currently reach the platform."""
+    """Raised when a provider cannot currently reach the platform.
+
+    Also used for rate-limiting: from the caller's perspective a rate
+    limit and a transient upstream outage call for the same response
+    (back off, try again later).
+    """
 
 
 class ProviderDataError(ProviderError):
     """Raised when a provider receives/returns data that cannot be trusted."""
+
+
+class ProviderConfigurationError(ProviderError):
+    """Raised when our own provider credentials/configuration are missing
+    or invalid. This is a deployment/setup problem on our side, distinct
+    from the platform rejecting a well-formed request.
+    """
+
+
+class ProviderAuthenticationError(ProviderError):
+    """Raised when the platform rejects our credentials (e.g. an expired
+    or invalid access token) as opposed to us never having configured one.
+    """
+
+
+class ProviderAccountIneligibleError(ProviderError):
+    """Raised when a source's platform account cannot be discovered under
+    our current authorized access model — e.g. a personal Instagram
+    account, when only public Business/Creator accounts are discoverable
+    via Business Discovery. This is an expected, honest outcome, not a
+    bug or a transient failure.
+    """
 
 
 @dataclass(frozen=True)

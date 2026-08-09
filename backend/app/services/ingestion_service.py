@@ -15,6 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.providers.social.base import (
     DiscoveredVideo,
+    ProviderAccountIneligibleError,
+    ProviderAuthenticationError,
+    ProviderConfigurationError,
     ProviderDataError,
     ProviderError,
     ProviderNotImplementedError,
@@ -90,6 +93,20 @@ async def _discover(provider: SocialProvider, source) -> list[DiscoveredVideo]:
     except ProviderNotImplementedError as exc:
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)
+        ) from exc
+    except ProviderAccountIneligibleError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    except ProviderConfigurationError as exc:
+        # Our own credentials/config are missing — a deployment problem,
+        # not something the caller can fix by retrying or changing input.
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+        ) from exc
+    except ProviderAuthenticationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
         ) from exc
     except ProviderUnavailableError as exc:
         raise HTTPException(

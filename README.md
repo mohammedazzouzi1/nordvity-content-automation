@@ -1,0 +1,1 @@
+# nordvity-content-automation

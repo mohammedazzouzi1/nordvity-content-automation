@@ -75,13 +75,79 @@ Local development is orchestrated with Docker Compose.
 
 ### Option A — Docker Compose (full stack)
 
+The full stack — PostgreSQL, Redis, the FastAPI backend, a Celery worker, and
+the Next.js frontend — runs entirely in Docker. You do not need PostgreSQL or
+Redis installed on the host.
+
+**1. Prerequisites**
+
+- Docker Desktop (Docker Engine + Docker Compose v2)
+
+**2. Environment setup**
+
+Copy the example environment file and adjust values if needed:
+
 ```bash
 cp .env.example .env
+```
+
+**3. Start the stack**
+
+```bash
 docker compose up --build
+```
+
+Add `-d` to run in the background:
+
+```bash
+docker compose up --build -d
 ```
 
 - Backend: http://localhost:8000/health
 - Frontend: http://localhost:3000
+
+**4. Check service status**
+
+```bash
+docker compose ps
+```
+
+All services (`postgres`, `redis`, `backend`, `worker`, `frontend`) should be
+`Up` (postgres/redis show `healthy` once their healthchecks pass).
+
+**5. View logs**
+
+```bash
+docker compose logs -f
+```
+
+Or for a single service:
+
+```bash
+docker compose logs -f backend
+```
+
+**6. Rebuild after dependency changes**
+
+```bash
+docker compose up --build
+```
+
+**7. Stop the stack**
+
+```bash
+docker compose down
+```
+
+This stops and removes the containers but keeps the named volumes
+(`postgres_data`, `redis_data`), so database data persists across restarts.
+Only add `-v` if you intentionally want to wipe that data.
+
+**8. Run backend tests**
+
+```bash
+docker compose exec backend pytest
+```
 
 ### Option B — Run services individually
 

@@ -9,12 +9,14 @@ platforms, with AI assistance along the way.
 ## Current Status
 
 **MVP under active development.** Completed so far: project bootstrap
-(Milestone 1), local Docker infrastructure (Milestone 2), and a database
-foundation (Milestone 3) — an async SQLAlchemy/PostgreSQL layer managed
-through Alembic migrations, with core models for the partner → source →
-video → processing/publication workflow. No business features (social
-integrations, scraping, downloading, video processing, publishing,
-authentication, AI, or analytics) have been implemented yet.
+(Milestone 1), local Docker infrastructure (Milestone 2), a database
+foundation (Milestone 3), and a social sources & content ingestion
+foundation (Milestone 4) — source management, a provider abstraction for
+Instagram/TikTok/Facebook, URL validation/normalization, and a discovery
+service that persists deduplicated `Video` rows. **No real scraping,
+downloading, video processing, or publishing has been implemented yet** —
+see "Social Sources & Content Ingestion" below for exactly what that means.
+No authentication, AI, or analytics either.
 
 ## Architecture Overview
 
@@ -51,9 +53,10 @@ Local development is orchestrated with Docker Compose.
 │   │   ├── models/              # SQLAlchemy models + enums
 │   │   ├── schemas/              # Pydantic schemas
 │   │   ├── repositories/          # data-access functions per model
-│   │   ├── services/               # business logic
-│   │   ├── providers/               # external integrations (future)
-│   │   ├── workers/                  # background jobs
+│   │   ├── services/               # business logic (validation, orchestration)
+│   │   ├── providers/               # social platform provider abstraction
+│   │   │   └── social/               # base contract + instagram/tiktok/facebook + registry
+│   │   ├── workers/                  # background jobs / Celery tasks
 │   │   ├── storage/                   # storage access layer
 │   │   └── main.py                    # app entry point
 │   ├── alembic/          # migration environment + versions/
@@ -226,13 +229,61 @@ alembic revision --autogenerate -m "message"   # generate a new migration
 - `GET /health/db` — executes `SELECT 1` against PostgreSQL; only returns
   `200` if the database is reachable.
 
-**Verification endpoints** (`backend/app/api/partners.py`) — minimal, not a
-full CRUD API, added to prove the database foundation end-to-end:
+**Verification endpoints** — minimal, not a full CRUD API:
 
-- `POST /api/v1/partners`
-- `GET /api/v1/partners`
-- `GET /api/v1/partners/{id}`
-- `POST /api/v1/partners/{id}/sources`
+- `POST /api/v1/partners` / `GET /api/v1/partners` / `GET /api/v1/partners/{id}`
+- `POST /api/v1/partners/{id}/sources` — create a Source under a Partner
+- `GET /api/v1/partners/{id}/sources` — list a Partner's Sources
+- `GET /api/v1/sources/{id}` / `PATCH /api/v1/sources/{id}` — retrieve /
+  update (profile URL, external id, `is_active`) a Source
+- `POST /api/v1/sources/{id}/ingest` — trigger discovery for a Source (see
+  below)
+
+## Social Sources & Content Ingestion
+
+**Conceptual workflow:** `Partner → Source → discover videos → download →
+filter/process → publish`. Milestone 4 builds the foundation for the
+"discover videos" step only.
+
+**Provider abstraction** (`backend/app/providers/social/`) — a
+`SocialProvider` contract (`validate_source`, `fetch_source_metadata`,
+`discover_videos`, `fetch_video_metadata`) implemented once per platform
+(Instagram, TikTok, Facebook), selected via `providers/social/registry.py`.
+This is the only seam that's allowed to know how a platform's URLs/content
+are shaped — API routes never talk to providers or the database directly
+(`API → service → provider → repository`).
+
+**What's real vs. not, per provider:**
+
+| Capability | Status |
+|---|---|
+| Source URL validation/normalization | ✅ Implemented and tested for all 3 platforms |
+| `discover_videos` / `fetch_source_metadata` / `fetch_video_metadata` | ❌ Raise `ProviderNotImplementedError` — no real platform integration exists yet |
+
+Calling `POST /api/v1/sources/{id}/ingest` against any real source today
+returns **`501 Not Implemented`** with a clear message — never fake data.
+
+**URL normalization** (`backend/app/services/url_normalization.py`) — pure,
+framework-independent validation for Instagram/TikTok/Facebook profile
+URLs: strips `www.`, trailing slashes, and tracking/query parameters;
+rejects unsupported URL forms (e.g. individual post URLs, non-profile
+pages) with a specific error rather than guessing.
+
+**Ingestion service** (`backend/app/services/ingestion_service.py`)
+orchestrates: load Source → resolve provider → require `is_active` →
+`discover_videos` → deduplicate against existing `Video` rows
+(`source_id + external_id`, enforced at the database level too) → persist
+new videos → return a summary (`discovered`/`created`/`duplicates`/`failed`
+counts). This orchestration is fully tested using an in-test fake provider
+(never shipped in application code) so dedup/error-handling logic doesn't
+depend on a real platform integration existing.
+
+**Background jobs:** `app/workers/ingestion_tasks.py` adds a minimal Celery
+task (`app.workers.ingest_source`) wrapping the ingestion service, since
+Redis/Celery infrastructure already exists from Milestone 2. It is **not**
+wired into the API yet — `POST /sources/{id}/ingest` still runs
+synchronously. The task is the extension point for a future
+scheduler/async execution milestone.
 
 ## Git Workflow
 

@@ -41,8 +41,9 @@ Monorepo with a decoupled backend/frontend:
 │   │   ├── schemas/            # Pydantic request/response schemas
 │   │   ├── repositories/        # data-access functions per model
 │   │   ├── services/             # business logic, called from API routes
-│   │   ├── providers/             # external integrations (social, AI, etc.) — not yet implemented
-│   │   ├── workers/                # background/async job definitions
+│   │   ├── providers/             # social platform provider abstraction
+│   │   │   └── social/             # base contract + instagram/tiktok/facebook + registry
+│   │   ├── workers/                # background/async job definitions (Celery tasks)
 │   │   ├── storage/                 # storage access layer
 │   │   └── main.py                  # FastAPI app entry point
 │   ├── alembic/                      # migration environment + versions/
@@ -148,20 +149,44 @@ Rules:
 
 ## Current Milestone / Status
 
-**Milestone 3 — Database Foundation** (branch: `feature/database-foundation`)
+**Milestone 4 — Social Sources & Content Ingestion Foundation**
+(branch: `feature/content-ingestion`)
 
-- Milestone 1 (project bootstrap) and Milestone 2 (Docker infrastructure)
-  are complete and merged into `develop`.
-- Async SQLAlchemy 2.x database layer (`app/db/`), backed by PostgreSQL via
-  asyncpg, with Alembic migrations as the source of truth for schema.
-- Core models: `Partner`, `Source`, `Video`, `ProcessingJob`, `Publication`,
-  covering the conceptual workflow (partner → source → video →
-  processing/publication) without implementing any of it.
-- `GET /health/db` added alongside the existing `GET /health`.
-- Minimal repository/service layer and `POST/GET /api/v1/partners`,
-  `GET /api/v1/partners/{id}`, `POST /api/v1/partners/{id}/sources`
-  endpoints exist only to verify the database foundation end-to-end — not a
-  full CRUD API.
-- No authentication, scraping, downloading, video processing, publishing,
-  AI, or analytics have been implemented yet. These are scoped to future
-  milestones.
+- Milestones 1–3 (project bootstrap, Docker infrastructure, database
+  foundation — commit `903f9a7`) are complete and merged into `develop`.
+- No database schema changes in this milestone — the Milestone 3 `Source`/
+  `Video` models already covered everything discovery/ingestion needs.
+- **Provider abstraction** (`app/providers/social/`): a `SocialProvider`
+  contract (`validate_source`, `fetch_source_metadata`, `discover_videos`,
+  `fetch_video_metadata`) with one implementation per platform (Instagram,
+  TikTok, Facebook), selected via `providers/social/registry.py`. URL
+  validation is genuinely implemented and tested for all three platforms;
+  `discover_videos`/metadata fetching raise `ProviderNotImplementedError`
+  for all three — no real platform integration is authorized or
+  implemented yet. `POST /api/v1/sources/{id}/ingest` against a real
+  source returns `501 Not Implemented`, never fake data.
+- **URL normalization** (`app/services/url_normalization.py`): pure,
+  framework-independent validation/normalization for Instagram/TikTok/
+  Facebook profile URLs (strips `www.`, trailing slashes, tracking query
+  params; rejects unsupported forms with a specific error).
+- **Source management**: `source_service.py` (moved out of
+  `partner_service.py`, which now only owns Partner logic) — create, list,
+  get, update (URL/`is_active`) for sources, validated through the
+  provider layer.
+- **Ingestion service** (`app/services/ingestion_service.py`): orchestrates
+  load Source → resolve provider → discover → deduplicate
+  (`source_id + external_id`, enforced at the DB level too, with an
+  `IntegrityError` safety net for races) → persist `Video` rows → return
+  an `IngestionSummary`. Fully tested via an in-test fake provider (never
+  shipped in application code) since discovery has no real implementation
+  to exercise yet.
+- **Background jobs**: a minimal Celery task
+  (`app/workers/ingestion_tasks.py`, `app.workers.ingest_source`) wraps the
+  ingestion service as an extension point. Not wired into the API — the
+  ingest endpoint still runs synchronously; no scheduling/cron was built.
+- Endpoints added: `GET /api/v1/partners/{id}/sources`,
+  `GET /api/v1/sources/{id}`, `PATCH /api/v1/sources/{id}`,
+  `POST /api/v1/sources/{id}/ingest`.
+- No real scraping/downloading, video processing, AI, automatic
+  publishing, scheduling, or authentication have been implemented. These
+  are scoped to future milestones.

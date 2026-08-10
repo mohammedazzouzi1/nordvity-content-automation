@@ -1,5 +1,15 @@
 """Low-level HTTP adapter for Instagram's Business Discovery API.
 
+**Not used by the current discovery flow.** Product decision: Instagram
+discovery currently uses web scraping (`instagram_scraping_client.py`,
+`InstagramScrapingClient`), not this API client. This module is kept
+isolated, fully functional, and independently tested so a future milestone
+can switch `InstagramProvider` back to API-based discovery — via
+`InstagramProvider(client=InstagramClient(...))` — without changing
+`ingestion_service` or the database layer; both clients return the same raw
+item shape. Do not spend further effort extending this as the primary
+discovery mechanism.
+
 Owns exactly one thing: making authenticated Graph API requests and
 translating HTTP/Graph-API-level failures into the shared provider error
 types. Returns raw dicts — it does not know about our domain objects

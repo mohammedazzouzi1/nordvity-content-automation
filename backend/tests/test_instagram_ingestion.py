@@ -1,14 +1,14 @@
 """End-to-end ingestion tests using the real InstagramProvider (with its
 HTTP client mocked) run through the real ingestion_service — verifying
 discovery, deduplication/idempotency, and error propagation all the way
-from a mocked Instagram response to persisted Video rows.
+from a mocked scraped Instagram profile page to persisted Video rows.
 
-Also covers the POST /api/v1/sources/{id}/ingest API path with the
-Instagram provider substituted via dependency injection at the service
-layer (the API itself is exercised through test_sources_api.py-style
-TestClient calls; here we go through ingestion_service directly, which is
-what the route calls).
+Also covers that ingestion only ever scrapes the single, explicitly
+configured Source account — never any other account, hashtag, or
+"suggested" content.
 """
+import json
+
 import httpx
 import pytest
 from fastapi import HTTPException
@@ -17,7 +17,7 @@ from app.models.enums import Platform
 from app.models.partner import Partner
 from app.models.source import Source
 from app.providers.social.instagram import InstagramProvider
-from app.providers.social.instagram_client import InstagramClient
+from app.providers.social.instagram_scraping_client import InstagramScrapingClient
 from app.repositories import video_repository
 from app.services import ingestion_service
 
@@ -41,30 +41,48 @@ async def _make_instagram_source(db_session, external_id: str = "acmehandle") ->
 
 
 def _instagram_provider(handler) -> InstagramProvider:
-    client = InstagramClient(
-        access_token="tok",
-        business_account_id="biz-123",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    client = InstagramScrapingClient(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
     return InstagramProvider(client=client)
 
 
-def _media_response(items: list[dict]) -> httpx.Response:
-    return httpx.Response(
-        200, json={"business_discovery": {"media": {"data": items, "paging": {}}}}
-    )
+def _profile_html(username: str, media_nodes: list[dict], *, is_private: bool = False) -> str:
+    shared_data = {
+        "entry_data": {
+            "ProfilePage": [
+                {
+                    "graphql": {
+                        "user": {
+                            "username": username,
+                            "is_private": is_private,
+                            "edge_owner_to_timeline_media": {
+                                "edges": [{"node": node} for node in media_nodes]
+                            },
+                        }
+                    }
+                }
+            ]
+        }
+    }
+    return f"<html><body><script>window._sharedData = {json.dumps(shared_data)};</script></body></html>"
+
+
+def _profile_response(username: str, media_nodes: list[dict], **kwargs) -> httpx.Response:
+    return httpx.Response(200, text=_profile_html(username, media_nodes, **kwargs))
 
 
 async def test_ingestion_creates_videos_from_instagram_discovery(db_session):
     source = await _make_instagram_source(db_session)
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return _media_response(
+        return _profile_response(
+            "acmehandle",
             [
-                {"id": "1", "media_type": "VIDEO", "permalink": "https://ig/p/1/", "caption": "a"},
-                {"id": "2", "media_type": "VIDEO", "permalink": "https://ig/p/2/", "caption": "b"},
-                {"id": "3", "media_type": "IMAGE", "permalink": "https://ig/p/3/"},
-            ]
+                {"id": "1", "__typename": "GraphVideo", "shortcode": "p1", "edge_media_to_caption": {"edges": [{"node": {"text": "a"}}]}},
+                {"id": "2", "__typename": "GraphVideo", "shortcode": "p2", "edge_media_to_caption": {"edges": [{"node": {"text": "b"}}]}},
+                {"id": "3", "__typename": "GraphImage", "shortcode": "p3"},
+            ],
         )
 
     summary = await ingestion_service.ingest_source(
@@ -77,13 +95,26 @@ async def test_ingestion_creates_videos_from_instagram_discovery(db_session):
     assert summary.failed == 0
 
 
+async def test_ingestion_only_scrapes_the_configured_source_account(db_session):
+    """No random/hashtag/suggested-account discovery: the request is always
+    for exactly the username on the Source, and nothing else."""
+    source = await _make_instagram_source(db_session, external_id="onlythisaccount")
+    requested_paths = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.path)
+        return _profile_response("onlythisaccount", [{"id": "1", "__typename": "GraphVideo", "shortcode": "p1"}])
+
+    await ingestion_service.ingest_source(db_session, source.id, provider=_instagram_provider(handler))
+
+    assert requested_paths == ["/onlythisaccount/"]
+
+
 async def test_repeated_ingestion_is_idempotent(db_session):
     source = await _make_instagram_source(db_session)
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return _media_response(
-            [{"id": "1", "media_type": "VIDEO", "permalink": "https://ig/p/1/"}]
-        )
+        return _profile_response("acmehandle", [{"id": "1", "__typename": "GraphVideo", "shortcode": "p1"}])
 
     first = await ingestion_service.ingest_source(
         db_session, source.id, provider=_instagram_provider(handler)
@@ -104,12 +135,13 @@ async def test_malformed_video_items_counted_as_failed(db_session):
     source = await _make_instagram_source(db_session)
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return _media_response(
+        return _profile_response(
+            "acmehandle",
             [
-                {"id": "1", "media_type": "VIDEO", "permalink": "https://ig/p/1/"},
-                {"media_type": "VIDEO", "permalink": "https://ig/p/2/"},  # missing id
-                {"id": "3", "media_type": "VIDEO"},  # missing permalink
-            ]
+                {"id": "1", "__typename": "GraphVideo", "shortcode": "p1"},
+                {"__typename": "GraphVideo", "shortcode": "p2"},  # missing id
+                {"id": "3", "__typename": "GraphVideo"},  # missing shortcode
+            ],
         )
 
     summary = await ingestion_service.ingest_source(
@@ -125,7 +157,7 @@ async def test_account_ineligible_propagates_as_422(db_session):
     source = await _make_instagram_source(db_session)
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={})
+        return _profile_response("acmehandle", [], is_private=True)
 
     with pytest.raises(HTTPException) as exc_info:
         await ingestion_service.ingest_source(
@@ -134,21 +166,46 @@ async def test_account_ineligible_propagates_as_422(db_session):
     assert exc_info.value.status_code == 422
 
 
-async def test_missing_credentials_propagates_as_500(db_session):
+async def test_scraper_network_failure_propagates_as_503(db_session):
     source = await _make_instagram_source(db_session)
 
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
     with pytest.raises(HTTPException) as exc_info:
-        # No provider override -> goes through the real registry, which
-        # builds InstagramClient from (empty, in tests) settings.
-        await ingestion_service.ingest_source(db_session, source.id)
-    assert exc_info.value.status_code == 500
+        await ingestion_service.ingest_source(
+            db_session, source.id, provider=_instagram_provider(handler)
+        )
+    assert exc_info.value.status_code == 503
+
+
+async def test_default_provider_uses_scraping_without_requiring_credentials(db_session, monkeypatch):
+    """Going through the real registry (no provider override) must use the
+    scraping client by default and must not require any Instagram API
+    credentials — but must still never touch the real network in tests."""
+    import app.providers.social.instagram_scraping_client as scraping_client_module
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _profile_response("acmehandle", [{"id": "1", "__typename": "GraphVideo", "shortcode": "p1"}])
+
+    real_async_client = httpx.AsyncClient
+
+    def fake_async_client(*args, **kwargs):
+        return real_async_client(transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(scraping_client_module.httpx, "AsyncClient", fake_async_client)
+
+    source = await _make_instagram_source(db_session)
+    summary = await ingestion_service.ingest_source(db_session, source.id)
+
+    assert summary.created == 1
 
 
 async def test_ingestion_summary_matches_response_schema(db_session):
     source = await _make_instagram_source(db_session)
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return _media_response([{"id": "1", "media_type": "VIDEO", "permalink": "https://ig/p/1/"}])
+        return _profile_response("acmehandle", [{"id": "1", "__typename": "GraphVideo", "shortcode": "p1"}])
 
     summary = await ingestion_service.ingest_source(
         db_session, source.id, provider=_instagram_provider(handler)

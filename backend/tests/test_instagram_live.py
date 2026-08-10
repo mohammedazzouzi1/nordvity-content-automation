@@ -1,5 +1,10 @@
 """Opt-in live Instagram Business Discovery integration test.
 
+This validates the *retained, currently-unused-by-default* API client
+(`InstagramClient`) kept isolated for a future milestone — it does not
+exercise the current scraping-based discovery path, which is not the
+subject of further live-test investment right now.
+
 NEVER runs as part of the normal test suite — `backend/pytest.ini` sets
 `addopts = -m "not integration"`, so a bare `pytest` run always excludes
 this file regardless of what's in the environment. Run it explicitly with:

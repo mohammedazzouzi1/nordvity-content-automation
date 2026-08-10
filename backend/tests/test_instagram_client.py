@@ -1,5 +1,9 @@
 """Tests for the low-level Instagram Business Discovery HTTP client.
 
+This client is retained for a future API-based discovery milestone but is
+*not* used by the current (scraping-based) default discovery path — see
+instagram_scraping_client.py / test_instagram_scraping_client.py for that.
+
 All network access is mocked via httpx.MockTransport — no test in this
 file (or anywhere in the normal suite) depends on Instagram being online.
 """

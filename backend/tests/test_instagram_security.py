@@ -1,6 +1,11 @@
-"""Security checks for the Instagram integration: the access token must
-never leak into exception messages/representations, and test fixtures
-must never contain anything that looks like a real credential.
+"""Security checks for the Instagram integration.
+
+Covers the retained (currently unused-by-default) Business Discovery API
+client: its access token must never leak into exception
+messages/representations, and test fixtures must never contain anything
+that looks like a real credential. The current scraping-based discovery
+path uses no credentials at all; its guard against sending
+authentication/session data is covered in test_instagram_scraping_client.py.
 
 (".env is never committed" and "no secrets staged" are verified as part
 of the actual git commit process, not here — that's a repository-hygiene

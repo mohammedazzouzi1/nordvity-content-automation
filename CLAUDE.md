@@ -154,7 +154,7 @@ Rules:
 
 ## Current Milestone / Status
 
-**Milestone 5 — Real Instagram Content Discovery**
+**Milestone 5 — Real Instagram Content Discovery (via scraping)**
 (branch: `feature/instagram-discovery`, based on the unmerged
 `feature/content-ingestion`)
 
@@ -162,48 +162,79 @@ Rules:
   4 (`feature/content-ingestion`, latest `ff4d55e`) and 5 are feature
   branches not yet merged into `develop`.
 - No database schema changes — the Milestone 3 `Source`/`Video` models
-  already covered everything a real integration needs (Instagram media
-  `permalink` → `Video.source_url`, media `id` → `Video.external_id`).
-- **Real Instagram integration**, scoped to what Meta's Business Discovery
-  API actually supports: our own connected Instagram professional account
-  can look up another **public Business or Creator** account's media by
-  username, without that account authorizing us. **Personal Instagram
-  accounts have no official discovery path at all** — sources pointing at
-  one fail with a clear `422 ProviderAccountIneligibleError`, never
-  silently return nothing or fake data. `fetch_video_metadata` has no
-  supported implementation (Meta's API refuses direct single-media-object
-  reads for accounts we don't own) and keeps raising
-  `ProviderNotImplementedError`, citing this explicitly.
-  - `app/providers/social/instagram_client.py` — isolated HTTP adapter
-    (httpx) owning the Graph API request, pagination (bounded
-    `page_size`/`max_pages`, never unbounded), and mapping HTTP/Graph
-    error responses to provider exceptions. Never logs or echoes the
-    access token.
-  - `app/providers/social/instagram.py` — maps raw Business Discovery
-    dicts to `DiscoveredVideo`/`SourceMetadata`; only `media_type ==
-    "VIDEO"` counts as a video (images/carousels ignored, not fabricated
-    into fake videos); a video-typed item with a missing id/permalink is
+  already covered everything a real integration needs (Instagram post
+  permalink → `Video.source_url`, post id → `Video.external_id`).
+- **Product decision (superseding the milestone's original Business
+  Discovery API approach): Instagram discovery currently uses web
+  scraping of explicitly, manually configured public profile URLs, not
+  Meta's official API.** The `Source` row is the sole source of truth for
+  which account gets ingested — there is no search, hashtag, or
+  suggested-account discovery, and none is planned on the scraping path.
+  A future dashboard will add UI for managing Sources; the account-source-
+  of-truth model doesn't change when that lands.
+  - `app/providers/social/instagram_scraping_client.py` —
+    `InstagramScrapingClient`, the current discovery client. Issues a
+    single unauthenticated `GET` to the given username's public profile
+    page and parses the `window._sharedData` JSON Instagram embeds in the
+    page. No login, session cookies, proxy rotation, CAPTCHA solving, or
+    fingerprint spoofing; a login-wall redirect, block, or rate limit
+    fails cleanly (`ProviderUnavailableError`/`ProviderDataError`) rather
+    than being worked around. Private accounts raise
+    `ProviderAccountIneligibleError` (422) — only public profiles are
+    scraped. Returns raw dicts in the same shape
+    (`id`/`media_type`/`permalink`/`caption`/`timestamp`) the retained API
+    client uses, so `InstagramProvider`'s mapping logic is shared
+    unchanged by both. Only reads the first page of posts embedded on the
+    profile page — no further pagination against internal endpoints
+    (accepted limitation, not an oversight).
+  - `app/providers/social/instagram.py` — `InstagramProvider` now
+    defaults its client to `InstagramScrapingClient` (previously
+    `InstagramClient`). Accepts any client satisfying the
+    `InstagramDiscoveryClient` structural `Protocol` (`get_account`,
+    `get_media`), so a future milestone can switch back to the API client
+    via `InstagramProvider(client=InstagramClient(...))` without touching
+    `ingestion_service` or the database layer. Media-eligibility mapping
+    (`_to_discovered_video`) is unchanged: only `media_type == "VIDEO"`
+    counts as a video (images/carousels ignored, not fabricated into fake
+    videos); a video-typed item with a missing id/permalink is
     deliberately *not* dropped — it's passed through so
     `ingestion_service`'s existing validity check counts it as `failed`.
-  - New config: `INSTAGRAM_ACCESS_TOKEN`, `INSTAGRAM_BUSINESS_ACCOUNT_ID`,
-    `INSTAGRAM_API_VERSION` (`app/core/config.py`, `.env.example`). Missing
-    credentials fail clearly (`500`) rather than silently no-oping;
-    obtaining them is an out-of-band Meta setup step, not built by this
-    app.
-  - Extended the provider error taxonomy (`providers/social/base.py`,
-    additive): `ProviderConfigurationError` (500), `ProviderAuthenticationError`
-    (502), `ProviderAccountIneligibleError` (422) — mapped in
-    `ingestion_service.py` alongside the existing `ProviderNotImplementedError`
-    (501) / `ProviderUnavailableError` (503) / `ProviderDataError` (502).
+  - `app/providers/social/instagram_client.py` (`InstagramClient`, the
+    Business Discovery API adapter) is **retained, unchanged, fully
+    tested, and isolated — but not used by the current discovery flow**.
+    Kept as the future API-based implementation option; do not invest
+    further work making it the primary discovery mechanism for this
+    milestone.
+  - `INSTAGRAM_ACCESS_TOKEN` / `INSTAGRAM_BUSINESS_ACCOUNT_ID` /
+    `INSTAGRAM_API_VERSION` (`app/core/config.py`, `.env.example`) remain
+    defined for that future API path only; scraping needs no credentials
+    and is never blocked on their absence.
+  - Existing provider error taxonomy (`providers/social/base.py`) reused
+    as-is by the scraping client — no new error types were needed:
+    `ProviderAccountIneligibleError` (422, private accounts),
+    `ProviderDataError` (502, malformed/unexpected page data),
+    `ProviderUnavailableError` (503, network failure/timeout/login-wall/
+    rate-limit/block).
 - TikTok and Facebook are unchanged from Milestone 4 — still
   `ProviderNotImplementedError` / `501` for everything beyond URL
   validation.
-- Tests: 47 new tests (client, provider, ingestion, API, security), all
-  mocking HTTP via `httpx.MockTransport` — no test depends on Instagram
-  being online. A separate opt-in `pytest -m integration` test
+- Tests: scraping client, provider, and ingestion tests rewritten to mock
+  HTTP responses as scraped profile-page HTML (`httpx.MockTransport`) —
+  no test depends on Instagram being online, and none relies on any
+  authentication/anti-bot bypass mechanism (there is none in the client to
+  exercise). Coverage includes: only the configured Source account is ever
+  requested, video-only posts map to `DiscoveredVideo`, image-only posts
+  are ignored, malformed/incomplete scraped items are never fabricated
+  into fake videos, repeated ingestion stays idempotent, and scraper
+  network/block failures map through the existing provider error model.
+  The retained `InstagramClient` (API) keeps its own independent test
+  coverage. A separate opt-in `pytest -m integration` test
   (`tests/test_instagram_live.py`) exists for manual, credential-gated
-  live verification only, and is excluded from the default run.
-- Explicitly NOT implemented: arbitrary/personal-account discovery (not
-  possible via any authorized API — see above), TikTok/Facebook discovery,
-  video downloading, processing, publishing, AI, scheduling, or an
-  authentication system for Nordvity itself.
+  live verification of that retained API path only, and is excluded from
+  the default run.
+- Explicitly NOT implemented: any random/search/hashtag/suggested-account
+  discovery (never planned — accounts are always manually configured),
+  API-based discovery (retained but not wired in as default), further
+  pagination beyond a scraped profile page's first batch of posts,
+  TikTok/Facebook discovery, video downloading, processing, publishing,
+  AI, scheduling, or an authentication system for Nordvity itself.

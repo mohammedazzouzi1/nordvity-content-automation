@@ -14,13 +14,14 @@ foundation (Milestone 3), a social sources & content ingestion foundation
 (Milestone 4), and real Instagram content discovery (Milestone 5) — source
 management, a provider abstraction for Instagram/TikTok/Facebook, URL
 validation/normalization, a discovery service that persists deduplicated
-`Video` rows, and a real (scope-limited) Instagram integration via Meta's
-Business Discovery API. **No downloading, video processing, or publishing
-has been implemented yet, and TikTok/Facebook discovery is still not
-implemented** — see "Social Sources & Content Ingestion" below for exactly
-what that means, including an important limitation on which Instagram
-accounts are actually discoverable. No authentication, AI, or analytics
-either.
+`Video` rows, and a real Instagram integration that **scrapes the public
+profile pages of explicitly, manually configured Sources** (product
+decision — see "Social Sources & Content Ingestion" below). **No
+downloading, video processing, or publishing has been implemented yet, and
+TikTok/Facebook discovery is still not implemented** — see that section for
+exactly what's real, including how Instagram accounts are selected and an
+important limitation on private accounts. No authentication, AI, or
+analytics either.
 
 ## Architecture Overview
 
@@ -59,7 +60,7 @@ Local development is orchestrated with Docker Compose.
 │   │   ├── repositories/          # data-access functions per model
 │   │   ├── services/               # business logic (validation, orchestration)
 │   │   ├── providers/               # social platform provider abstraction
-│   │   │   └── social/               # base contract + instagram/tiktok/facebook + registry + instagram_client (Business Discovery HTTP adapter)
+│   │   │   └── social/               # base contract + instagram/tiktok/facebook + registry + instagram_scraping_client (current) + instagram_client (future API adapter)
 │   │   ├── workers/                  # background jobs / Celery tasks
 │   │   ├── storage/                   # storage access layer
 │   │   └── main.py                    # app entry point
@@ -265,55 +266,56 @@ are shaped — API routes never talk to providers or the database directly
 | Capability | Instagram | TikTok / Facebook |
 |---|---|---|
 | Source URL validation/normalization | ✅ | ✅ |
-| `discover_videos` | ✅ (scope-limited — see below) | ❌ `ProviderNotImplementedError` |
-| `fetch_source_metadata` | ✅ (scope-limited — see below) | ❌ `ProviderNotImplementedError` |
-| `fetch_video_metadata` | ❌ *(no supported API path — see below)* | ❌ `ProviderNotImplementedError` |
+| `discover_videos` | ✅ via scraping, manually-configured accounts only — see below | ❌ `ProviderNotImplementedError` |
+| `fetch_source_metadata` | ✅ via scraping — see below | ❌ `ProviderNotImplementedError` |
+| `fetch_video_metadata` | ❌ *(no single-post fetch on either path — see below)* | ❌ `ProviderNotImplementedError` |
 
 ### Instagram: what's actually discoverable
 
-Instagram discovery uses Meta's **Business Discovery API**
-(`backend/app/providers/social/instagram_client.py`), which lets our own
-connected Instagram professional account look up another account's public
-data by username, **without that account authorizing our app**. This is
-real and works — but only under real, non-negotiable platform limits:
+**Product decision: Instagram discovery currently uses web scraping, not
+Meta's official API.** `InstagramProvider`
+(`backend/app/providers/social/instagram.py`) delegates to
+`InstagramScrapingClient`
+(`backend/app/providers/social/instagram_scraping_client.py`) by default:
 
-- **Only public Business or Creator Instagram accounts are discoverable.**
-  Personal (regular) public accounts have **no official discovery API at
-  all** — Meta's platform simply doesn't expose one. Ingesting a Source
-  pointing at a personal account fails with a clear `422` error
-  (`ProviderAccountIneligibleError`) — it does not silently return nothing
-  or fake data.
-- A single media object cannot be fetched directly for an account we don't
-  own (`fetch_video_metadata` has no supported implementation and always
-  raises `ProviderNotImplementedError`, citing this) — only the bulk
-  `discover_videos` path (Business Discovery's nested media expansion)
-  works.
-- Only `media_type == "VIDEO"` items are treated as videos. Images and
-  carousel albums are ignored (not counted as failures) — we can't
-  reliably tell whether a carousel contains video children at this API
-  depth, so we don't guess.
-- Pagination is bounded (`page_size`/`max_pages`, safe defaults), never
-  unbounded.
+- **Accounts to scrape are always manually, explicitly configured** — the
+  `Source` row (created via `POST /partners/{id}/sources`) is the sole
+  source of truth for which Instagram profile gets ingested. There is no
+  search, hashtag, or "suggested account" discovery anywhere in this
+  codebase, and none is planned for scraping — a future dashboard will add
+  a UI for managing these Sources, but the underlying account-selection
+  model doesn't change.
+- The client issues a single, plain, unauthenticated `GET` to the public
+  profile page for that Source's username and parses whatever post data
+  Instagram embeds in the page. **No login, no session cookies, no proxy
+  rotation, no CAPTCHA solving, no fingerprint spoofing.** If Instagram
+  responds with a login wall, a block, or a rate limit, the client fails
+  cleanly (`ProviderUnavailableError`/`ProviderDataError`) rather than
+  attempting to work around it.
+- **Private accounts are not eligible.** Only public profiles can be
+  scraped; a Source pointing at a private account fails with a clear `422`
+  (`ProviderAccountIneligibleError`), never silently returning nothing or
+  fake data.
+- Only genuine video posts are treated as videos; image posts and
+  carousels are ignored (not counted as failures) — the same conservative
+  rule Instagram's data itself doesn't resolve unambiguously either way.
+- Only the first page of recent posts embedded in the profile page is read
+  (no further pagination against internal endpoints) — an accepted
+  limitation of scraping the public page, not an oversight.
+- A single media object cannot be fetched on its own; `fetch_video_metadata`
+  has no implementation on this path and always raises
+  `ProviderNotImplementedError`.
 
-**Put plainly: arbitrary public-account discovery is NOT implemented,
-because the authorized API does not provide that capability under the
-configured access model.** Only public Business/Creator accounts are
-reachable. Building broader discovery would require unauthorized
-scraping, which this project does not do.
-
-**Configuration** — required to ingest any Instagram source (see
-`.env.example`):
-
-```
-INSTAGRAM_ACCESS_TOKEN=            # our own connected IG account's access token
-INSTAGRAM_BUSINESS_ACCOUNT_ID=     # our own connected IG account's user ID
-INSTAGRAM_API_VERSION=v21.0        # Graph API version (override if Meta deprecates this one)
-```
-
-Both must be obtained out-of-band via Meta's Facebook Login for Business
-setup — this app does not perform that OAuth flow. Without both set,
-ingesting an Instagram source fails with a controlled `500` configuration
-error, never silently no-ops.
+Meta's official **Business Discovery API**
+(`backend/app/providers/social/instagram_client.py`, `InstagramClient`) is
+kept fully implemented, isolated, and independently tested, but is **not**
+used by the current discovery flow. It remains a drop-in replacement for a
+future milestone — `InstagramProvider(client=InstagramClient(...))` — since
+both clients return the same raw item shape; switching would not require
+changing `ingestion_service` or the database layer. See
+`INSTAGRAM_ACCESS_TOKEN` / `INSTAGRAM_BUSINESS_ACCOUNT_ID` /
+`INSTAGRAM_API_VERSION` in `.env.example` for that future path's
+configuration — none of it is required today.
 
 **Error mapping** (`backend/app/services/ingestion_service.py`):
 
@@ -322,11 +324,10 @@ error, never silently no-ops.
 | Source/Partner not found | 404 |
 | Source inactive | 409 |
 | Invalid source URL | 422 |
-| Account not eligible for discovery (e.g. personal account) | 422 |
-| Our own credentials missing | 500 |
-| Instagram rejected our credentials (invalid/expired token, permission denied) | 502 |
-| Malformed upstream data | 502 |
-| Rate limited / temporary upstream outage | 503 |
+| Account not eligible for discovery (e.g. private account) | 422 |
+| Instagram rejected our credentials *(future API path only)* | 502 |
+| Malformed/unexpected upstream data | 502 |
+| Rate limited / blocked / temporary upstream outage | 503 |
 | No real integration for this platform (TikTok/Facebook) | 501 |
 
 **URL normalization** (`backend/app/services/url_normalization.py`) — pure,
@@ -351,9 +352,12 @@ synchronously. The task is the extension point for a future
 scheduler/async execution milestone.
 
 **Testing:** all normal tests mock HTTP at the transport level
-(`httpx.MockTransport`) — nothing depends on Instagram being online. A
-real, opt-in, credential-gated live check exists for manual verification
-only:
+(`httpx.MockTransport`) — nothing in the default test run accesses real
+Instagram, and none of the scraping tests use any login/session/proxy
+bypass mechanism (there is none in the client to test). A real, opt-in,
+credential-gated live check exists for manual verification of the
+*retained future API path only* (`InstagramClient`, not the current
+scraping path):
 
 ```bash
 # Never runs as part of a normal `pytest` run (excluded by pytest.ini).

@@ -1,25 +1,31 @@
 """Instagram social provider.
 
-Real integration, scoped to what Meta's authorized Instagram Platform API
-actually supports: **Business Discovery**. This lets us look up another
-account's public data by username, without that account authorizing our
-app — but only for public Business/Creator accounts. Personal (regular)
-public Instagram accounts have no official discovery path at all; sources
-pointing at one will fail with `ProviderAccountIneligibleError`, not be
-guessed at or silently skipped.
+**Current discovery mechanism: web scraping** of the single, explicitly
+configured public profile URL on each Source (`InstagramScrapingClient`).
+This is a product decision — the source of truth for *which* accounts get
+discovered is always the `Source` row, never any form of search/hashtag/
+suggested-account discovery. Scraping only reads publicly accessible pages
+and fails cleanly (no CAPTCHA solving, proxy rotation, or other bypass) when
+Instagram blocks or challenges the request — see
+`instagram_scraping_client.py`.
 
-`fetch_video_metadata` has no supported implementation: Meta's docs are
-explicit that a single media object cannot be fetched directly
-(`GET /{media-id}`) for an account we don't own — media is only readable
-through the nested `business_discovery.media` expansion used by
-`discover_videos`. It keeps raising `ProviderNotImplementedError`.
+Meta's official **Business Discovery API** (`instagram_client.py`,
+`InstagramClient`) is kept isolated and fully functional, but is *not* used
+by the default discovery path. It remains available as a drop-in
+replacement — construct `InstagramProvider(client=InstagramClient(...))` —
+for a future milestone that switches to API-based discovery, without any
+changes to `ingestion_service` or the database layer: both clients return
+the same raw item shape (id, media_type, permalink, caption, timestamp)
+that `_to_discovered_video` below maps into `DiscoveredVideo`.
+
+`fetch_video_metadata` has no supported implementation on either path yet
+and keeps raising `ProviderNotImplementedError`.
 """
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
-from app.core.config import get_settings
 from app.models.enums import Platform
 from app.providers.social.base import (
     DiscoveredVideo,
@@ -28,36 +34,43 @@ from app.providers.social.base import (
     SocialProvider,
     SourceMetadata,
 )
-from app.providers.social.instagram_client import InstagramClient
+from app.providers.social.instagram_scraping_client import InstagramScrapingClient
 
 if TYPE_CHECKING:
     from app.models.source import Source
 
-# The only media type Business Discovery exposes that we treat as a video.
-# CAROUSEL_ALBUM is deliberately excluded: whether an album contains video
-# children isn't reliably knowable from this API depth, and guessing would
+# The only media type either client exposes that we treat as a video.
+# Carousels/albums are deliberately excluded: whether one contains video
+# children isn't reliably knowable at this data depth, and guessing would
 # risk fabricating video entries for image carousels.
 _ELIGIBLE_MEDIA_TYPE = "VIDEO"
+
+
+class InstagramDiscoveryClient(Protocol):
+    """Structural contract shared by `InstagramScrapingClient` (current) and
+    `InstagramClient` (future/API, kept isolated) so `InstagramProvider` can
+    use either interchangeably without knowing which one it has."""
+
+    async def get_account(self, username: str) -> dict: ...
+
+    async def get_media(self, username: str) -> list[dict]: ...
 
 
 class InstagramProvider(SocialProvider):
     platform = Platform.INSTAGRAM
 
-    def __init__(self, client: InstagramClient | None = None) -> None:
-        # Accepting an optional client lets tests inject a mocked
-        # InstagramClient directly, the same pattern ingestion_service uses
-        # for injecting a fake SocialProvider.
+    def __init__(self, client: InstagramDiscoveryClient | None = None) -> None:
+        # Accepting an optional client lets tests (or a future milestone)
+        # inject a mocked/alternate client directly, the same pattern
+        # ingestion_service uses for injecting a fake SocialProvider.
         self._client_override = client
 
-    def _client(self) -> InstagramClient:
+    def _client(self) -> InstagramDiscoveryClient:
         if self._client_override is not None:
             return self._client_override
-        settings = get_settings()
-        return InstagramClient(
-            access_token=settings.instagram_access_token,
-            business_account_id=settings.instagram_business_account_id,
-            api_version=settings.instagram_api_version,
-        )
+        # Default discovery path: scraping. No credentials required — see
+        # module docstring for how to switch to the API-based client.
+        return InstagramScrapingClient()
 
     async def fetch_source_metadata(self, source: "Source") -> SourceMetadata:
         username = self._require_username(source)
@@ -83,8 +96,7 @@ class InstagramProvider(SocialProvider):
     ) -> DiscoveredVideo:
         raise ProviderNotImplementedError(
             "Instagram does not support fetching a single media object directly "
-            "for an account we don't own — only discover_videos (Business "
-            "Discovery) is supported."
+            "for an account we don't own — only bulk discover_videos is supported."
         )
 
     @staticmethod

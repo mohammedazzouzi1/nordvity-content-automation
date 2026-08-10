@@ -1,6 +1,7 @@
-"""Minimal Celery application, used to verify worker/Redis connectivity.
-
-No business jobs are defined here yet — that is scoped to a future milestone.
+"""Celery application. `ping` only verifies worker/Redis connectivity;
+real business tasks live in their own modules, listed in `include` so the
+real worker process (`celery -A app.workers.celery_app worker`) registers
+them, not just test imports.
 """
 from celery import Celery
 
@@ -12,7 +13,7 @@ celery_app = Celery(
     "nordvity",
     broker=settings.redis_url,
     backend=settings.redis_url,
-    include=["app.workers.ingestion_tasks"],
+    include=["app.workers.ingestion_tasks", "app.workers.download_tasks"],
 )
 
 

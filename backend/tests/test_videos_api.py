@@ -19,6 +19,8 @@ from app.models.enums import Platform, VideoStatus
 from app.models.partner import Partner
 from app.models.source import Source
 from app.repositories import video_repository
+from app.services import download_service
+from app.workers.celery_app import celery_app
 
 PERMALINK = "https://www.instagram.com/p/p1/"
 CDN_URL = "https://cdn.example.com/video.mp4"
@@ -69,7 +71,7 @@ def _patch_storage_path(monkeypatch, tmp_path) -> None:
     get_settings.cache_clear()
 
 
-async def test_download_video_via_api_stores_file_and_returns_video(
+async def test_download_video_via_api_queues_then_completes_after_worker_runs(
     db_session, monkeypatch, tmp_path
 ) -> None:
     _patch_storage_path(monkeypatch, tmp_path)
@@ -91,6 +93,13 @@ async def test_download_video_via_api_stores_file_and_returns_video(
 
     _patch_transport(monkeypatch, handler)
 
+    # No real broker/worker in tests: capture what would have been enqueued,
+    # then run the same work `execute_download` (the task's own delegate)
+    # would run, as a separate step -- simulating the worker picking the
+    # job up later.
+    enqueued: dict[str, str] = {}
+    monkeypatch.setattr(celery_app, "send_task", lambda name, kwargs: enqueued.update(kwargs))
+
     try:
         with TestClient(app) as client:
             partner_id = client.post(
@@ -109,12 +118,21 @@ async def test_download_video_via_api_stores_file_and_returns_video(
             )
             assert video is not None
 
-            response = client.post(f"/api/v1/videos/{video.id}/download")
+            queued_response = client.post(f"/api/v1/videos/{video.id}/download")
+            assert queued_response.status_code == 202
+            assert queued_response.json()["status"] == "queued"
+            assert enqueued["video_id"] == str(video.id)
+
+            await download_service.execute_download(
+                db_session, uuid.UUID(enqueued["video_id"]), uuid.UUID(enqueued["job_id"])
+            )
+
+            final_response = client.get(f"/api/v1/videos/{video.id}")
     finally:
         get_settings.cache_clear()
 
-    assert response.status_code == 200
-    body = response.json()
+    assert final_response.status_code == 200
+    body = final_response.json()
     assert body["status"] == "downloaded"
     assert body["local_path"] is not None
     assert body["checksum"] is not None
@@ -127,7 +145,44 @@ def test_download_unknown_video_returns_404(db_session) -> None:
     assert response.status_code == 404
 
 
-async def _seed_video(db_session, *, status: str) -> tuple[uuid.UUID, uuid.UUID]:
+async def test_download_already_downloaded_video_returns_200_no_op(db_session) -> None:
+    video_id, _ = await _seed_video(
+        db_session, status="downloaded", local_path="/fake/already-downloaded.mp4"
+    )
+
+    with TestClient(app) as client:
+        response = client.post(f"/api/v1/videos/{video_id}/download")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "downloaded"
+
+
+async def test_list_video_jobs_returns_jobs_newest_first(db_session, monkeypatch) -> None:
+    video_id, _ = await _seed_video(db_session, status="discovered")
+    monkeypatch.setattr(celery_app, "send_task", lambda name, kwargs: None)
+
+    with TestClient(app) as client:
+        download_response = client.post(f"/api/v1/videos/{video_id}/download")
+        assert download_response.status_code == 202
+
+        jobs_response = client.get(f"/api/v1/videos/{video_id}/jobs")
+
+    assert jobs_response.status_code == 200
+    jobs = jobs_response.json()
+    assert len(jobs) == 1
+    assert jobs[0]["job_type"] == "download"
+    assert jobs[0]["status"] == "pending"
+
+
+def test_list_video_jobs_unknown_video_returns_404(db_session) -> None:
+    with TestClient(app) as client:
+        response = client.get(f"/api/v1/videos/{uuid.uuid4()}/jobs")
+    assert response.status_code == 404
+
+
+async def _seed_video(
+    db_session, *, status: str, local_path: str | None = None
+) -> tuple[uuid.UUID, uuid.UUID]:
     """Seeds a partner/source/video directly via the repository layer so
     review-flow tests don't need to run discovery/download through the API.
     """
@@ -153,6 +208,8 @@ async def _seed_video(db_session, *, status: str) -> tuple[uuid.UUID, uuid.UUID]
         source_url="https://www.instagram.com/p/review1/",
     )
     video.status = VideoStatus(status)
+    if local_path is not None:
+        video.local_path = local_path
     await db_session.commit()
     await db_session.refresh(video)
     return video.id, source.id

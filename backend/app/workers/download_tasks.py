@@ -1,10 +1,10 @@
-"""Celery task wrapping the download service.
+"""Celery task that actually performs a video download.
 
-Not wired into any endpoint yet — `POST /api/v1/videos/{id}/download` still
-runs the download synchronously within the request, mirroring
-`ingestion_tasks.py`'s reasoning exactly: this task is the extension point
-for running downloads asynchronously (e.g. from a future scheduler/queue),
-added now only because Celery/Redis infrastructure already exists.
+Enqueued by `download_service.enqueue_download` via `celery_app.send_task`
+(by task name -- not imported/called directly from there, which would
+create a circular import since this module imports `download_service` to
+do the real work). Registered on the real worker via `celery_app.py`'s
+`include` list.
 """
 import asyncio
 import uuid
@@ -17,10 +17,12 @@ from app.workers.celery_app import celery_app
 
 
 @celery_app.task(name="app.workers.download_video")
-def download_video_task(video_id: str) -> dict[str, Any]:
+def download_video_task(video_id: str, job_id: str) -> dict[str, Any]:
     async def _run() -> dict[str, Any]:
         async with async_session_factory() as db:
-            video = await download_service.download_video(db, uuid.UUID(video_id))
+            video = await download_service.execute_download(
+                db, uuid.UUID(video_id), uuid.UUID(job_id)
+            )
             return VideoRead.model_validate(video).model_dump(mode="json")
 
     return asyncio.run(_run())

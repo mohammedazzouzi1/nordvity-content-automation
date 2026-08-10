@@ -8,6 +8,10 @@ from app.models.enums import ProcessingJobStatus, ProcessingJobType
 from app.models.processing_job import ProcessingJob
 
 
+async def get_by_id(db: AsyncSession, job_id: uuid.UUID) -> ProcessingJob | None:
+    return await db.get(ProcessingJob, job_id)
+
+
 async def create(
     db: AsyncSession, *, video_id: uuid.UUID, job_type: ProcessingJobType
 ) -> ProcessingJob:

@@ -1,13 +1,17 @@
 """Orchestrates downloading an already-discovered Video's file to local storage.
 
-Flow: load Video (with its Source) -> short-circuit if already downloaded
--> resolve provider -> resolve a direct download URL -> stream the file to
-local storage while hashing/sizing it -> persist local_path/checksum/
-file_size_bytes and status=DOWNLOADED, tracked via a ProcessingJob(DOWNLOAD).
-
-Mirrors ingestion_service.py's shape: thin, HTTPException at the API
-boundary, optional provider injection (plus, here, storage_root/http_client)
-for tests — the same pattern ingestion_service uses for `provider`.
+Split into two halves:
+- `enqueue_download`: the fast, synchronous half a request handles directly
+  -- validates the video, creates a ProcessingJob(DOWNLOAD, PENDING), sets
+  the video to QUEUED, and hands the job off to the Celery worker via
+  `celery_app.send_task` (by task name, not a direct import of
+  `download_tasks` -- that module imports this one to run the work, so
+  importing it back here would be circular).
+- `execute_download`: the actual fetch/store work, run by the worker
+  (`app.workers.download_tasks.download_video_task`) -- re-loads the video
+  and job fresh by id, since this runs in a separate process. Mirrors
+  ingestion_service.py's shape: thin, HTTPException on provider errors,
+  optional provider/storage_root/http_client injection for tests.
 """
 import uuid
 from pathlib import Path
@@ -32,6 +36,7 @@ from app.providers.social.base import (
 from app.providers.social.registry import get_provider
 from app.repositories import processing_job_repository, video_repository
 from app.storage import local_storage
+from app.workers.celery_app import celery_app
 
 DEFAULT_EXTENSION = ".mp4"
 _CONTENT_TYPE_EXTENSIONS = {
@@ -41,10 +46,53 @@ _CONTENT_TYPE_EXTENSIONS = {
 }
 DOWNLOAD_TIMEOUT_SECONDS = 30.0
 
+# A video already has a file on disk in all three of these -- re-enqueueing
+# would silently overwrite an already-downloaded (and possibly already
+# reviewed) file.
+_ALREADY_HAS_FILE_STATUSES = {VideoStatus.DOWNLOADED, VideoStatus.ACCEPTED, VideoStatus.REJECTED}
+# A download is already in flight -- don't double-enqueue.
+_IN_FLIGHT_STATUSES = {VideoStatus.QUEUED, VideoStatus.DOWNLOADING}
 
-async def download_video(
+
+async def enqueue_download(db: AsyncSession, video_id: uuid.UUID) -> Video:
+    video = await video_repository.get_by_id(db, video_id)
+    if video is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+
+    if video.status in _ALREADY_HAS_FILE_STATUSES and video.local_path:
+        # Idempotent: never silently re-fetch/overwrite a file we already have.
+        return video
+    if video.status in _IN_FLIGHT_STATUSES:
+        # Already queued or being downloaded -- don't enqueue a duplicate job.
+        return video
+
+    job = await processing_job_repository.create(
+        db, video_id=video.id, job_type=ProcessingJobType.DOWNLOAD
+    )
+    video = await video_repository.update_status(db, video, VideoStatus.QUEUED)
+
+    try:
+        celery_app.send_task(
+            "app.workers.download_video",
+            kwargs={"video_id": str(video.id), "job_id": str(job.id)},
+        )
+    except Exception as exc:
+        # The job/video are already committed as QUEUED -- leave an
+        # inspectable trail instead of a job stuck in PENDING forever.
+        await video_repository.update_status(db, video, VideoStatus.FAILED)
+        await processing_job_repository.mark_failed(db, job, f"Could not enqueue download job: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not enqueue the download job.",
+        ) from exc
+
+    return video
+
+
+async def execute_download(
     db: AsyncSession,
     video_id: uuid.UUID,
+    job_id: uuid.UUID,
     *,
     provider: SocialProvider | None = None,
     storage_root: str | Path | None = None,
@@ -52,22 +100,18 @@ async def download_video(
 ) -> Video:
     video = await video_repository.get_by_id(db, video_id)
     if video is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+        raise ValueError(f"Video {video_id} not found")
+    job = await processing_job_repository.get_by_id(db, job_id)
+    if job is None:
+        raise ValueError(f"ProcessingJob {job_id} not found")
 
-    # Captured once, up front, while eagerly loaded — never re-read from
+    # Captured once, up front, while eagerly loaded -- never re-read from
     # `video.source` after a later db.refresh(video) below.
     source = video.source
-
-    if video.status == VideoStatus.DOWNLOADED and video.local_path:
-        # Idempotent: never silently re-fetch a video we already have.
-        return video
 
     active_provider = provider or get_provider(source.platform)
     root = storage_root if storage_root is not None else get_settings().storage_path
 
-    job = await processing_job_repository.create(
-        db, video_id=video.id, job_type=ProcessingJobType.DOWNLOAD
-    )
     await processing_job_repository.mark_running(db, job)
     video = await video_repository.update_status(db, video, VideoStatus.DOWNLOADING)
 

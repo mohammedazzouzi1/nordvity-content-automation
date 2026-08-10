@@ -154,6 +154,80 @@ Rules:
 
 ## Current Milestone / Status
 
+**Milestone 8 — Async Video Download via Celery**
+(branch: `feature/instagram-discovery`)
+
+- Wires `POST /api/v1/videos/{id}/download` onto the existing (previously
+  inert) Celery worker instead of blocking the request: it now enqueues a
+  job and returns immediately, and a new endpoint lets a caller poll for
+  completion. Both `ingestion_tasks.py` (Milestone 4) and
+  `download_tasks.py` (Milestone 6) had explicitly said "not wired into
+  any endpoint yet... this task is the extension point for running
+  [it] asynchronously... added now only because Celery/Redis
+  infrastructure already exists" — this milestone makes good on that for
+  download only (ingestion discovers many videos per call and doesn't map
+  onto the single-`video_id` `ProcessingJob` model without a schema
+  change, so it stays synchronous). Fixed a latent gap along the way:
+  `celery_app.py`'s `include` list never listed `download_tasks`, so the
+  real worker process didn't even know that task existed before this.
+- `app/services/download_service.py` split `download_video` into
+  `enqueue_download` (the fast synchronous half a request handles: 404
+  lookup, idempotency/in-flight checks, create `ProcessingJob(DOWNLOAD,
+  PENDING)`, set video `status=QUEUED` — reusing an enum member that had
+  never been set by any code before this — then
+  `celery_app.send_task("app.workers.download_video", kwargs=...)`) and
+  `execute_download` (the old function's fetch/store tail, unchanged
+  logic, now re-loading `video`/`job` fresh by id since it runs in a
+  separate worker process). `send_task` is called **by task name string**,
+  not by importing `download_tasks` and calling `.delay()` — that module
+  already imports this one to run the work, so importing it back here
+  would be circular; `send_task` is the standard Celery pattern for this
+  exact shape of problem.
+- Idempotency broadened from just `DOWNLOADED` to `DOWNLOADED`/`ACCEPTED`/
+  `REJECTED` (all three imply a file already exists on disk, since
+  Milestone 7 only reaches the latter two from `DOWNLOADED`) — fixes a
+  latent gap in the original Milestone 6 check, where re-POSTing download
+  on an already-reviewed video would have silently re-downloaded and
+  changed its checksum without resetting the review decision. A second
+  guard no-ops (no duplicate job) when a video is already `QUEUED`/
+  `DOWNLOADING`. If `send_task` itself fails (broker unreachable), the
+  already-committed job and video are marked `FAILED` with the error
+  recorded rather than leaving a job stuck in `PENDING` forever, and the
+  request gets a `503`.
+- `POST /videos/{id}/download` now returns `200` only for the true no-op
+  case (file already on disk); everything else — freshly queued or
+  already in flight — is `202`, same `VideoRead` body/schema as before
+  (its `status` field tells the caller which case it was, e.g. `queued`).
+- New `GET /api/v1/videos/{id}/jobs` (`app/schemas/processing_job.py`'s
+  new `ProcessingJobRead`, most-recent-first) lets a caller see *why* a
+  download failed (`error_message`) — reuses the `Video.processing_jobs`
+  relationship set up back in Milestone 3 (`lazy="selectin"`, so it's
+  already loaded, no new repository query needed) rather than adding a
+  flat `/processing-jobs/{id}` endpoint, since the client never needs a
+  bare job id up front. `processing_job_repository.get_by_id` (new) is
+  used internally by `execute_download` to re-load the job in the worker.
+- `execute_download` still raises `HTTPException` on provider errors even
+  though it now runs inside a Celery task with no HTTP request behind
+  it — kept for consistency with `ingestion_tasks.py`'s identical,
+  already-established convention. The job's `error_message`/`FAILED`
+  status (persisted before the exception is raised) is what a caller
+  polling asynchronously actually sees; the exception only affects
+  Celery's own success/failure bookkeeping.
+- Tests never touch a real Celery worker or Redis broker: every path
+  either monkeypatches `celery_app.send_task` or calls a task's `.run(...)`
+  directly (Celery's synchronous escape hatch), matching
+  `test_ingestion_task.py`'s existing precedent exactly.
+  `tests/test_download_service.py` was rewritten around the
+  `enqueue_download`/`execute_download` split; new
+  `tests/test_download_tasks.py` mirrors `test_ingestion_task.py` for the
+  download task; `tests/test_videos_api.py`'s full-flow download test now
+  asserts `202` at enqueue time and separately runs `execute_download`
+  in-process to simulate the worker, plus new tests for the job-listing
+  endpoint and the already-downloaded no-op case.
+- Explicitly NOT implemented this milestone: async ingestion (see above),
+  video transformation/processing, AI filtering, publishing, scheduling,
+  dashboard UI, or TikTok/Facebook work.
+
 **Milestone 7 — Video Filter / Review**
 (branch: `feature/instagram-discovery`)
 

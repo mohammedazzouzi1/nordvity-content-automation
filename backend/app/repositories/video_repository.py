@@ -31,6 +31,24 @@ async def get_by_id(db: AsyncSession, video_id: uuid.UUID) -> Video | None:
     return result.scalar_one_or_none()
 
 
+async def list_videos(
+    db: AsyncSession,
+    *,
+    status: VideoStatus | None = None,
+    source_id: uuid.UUID | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[Video]:
+    """Oldest-discovered-first, so a review queue works through videos FIFO."""
+    query = select(Video).order_by(Video.discovered_at).limit(limit).offset(offset)
+    if status is not None:
+        query = query.where(Video.status == status)
+    if source_id is not None:
+        query = query.where(Video.source_id == source_id)
+    result = await db.execute(query)
+    return list(result.scalars().all())
+
+
 async def create(
     db: AsyncSession,
     *,

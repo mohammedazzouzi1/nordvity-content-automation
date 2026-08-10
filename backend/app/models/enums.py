@@ -23,6 +23,8 @@ class VideoStatus(str, enum.Enum):
     QUEUED = "queued"
     DOWNLOADING = "downloading"
     DOWNLOADED = "downloaded"
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
     PROCESSING = "processing"
     PROCESSED = "processed"
     FAILED = "failed"

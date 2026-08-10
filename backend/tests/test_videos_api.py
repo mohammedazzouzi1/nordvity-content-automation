@@ -1,4 +1,4 @@
-"""API-level tests for POST /api/v1/videos/{id}/download.
+"""API-level tests for /api/v1/videos: download, list/retrieve, accept/reject.
 
 Follows the same full-TestClient-run pattern as test_instagram_api.py: the
 scraping client's and download service's HTTP transports are monkeypatched
@@ -15,6 +15,9 @@ import app.providers.social.instagram_scraping_client as scraping_client_module
 import app.services.download_service as download_service_module
 from app.core.config import get_settings
 from app.main import app
+from app.models.enums import Platform, VideoStatus
+from app.models.partner import Partner
+from app.models.source import Source
 from app.repositories import video_repository
 
 PERMALINK = "https://www.instagram.com/p/p1/"
@@ -121,4 +124,122 @@ async def test_download_video_via_api_stores_file_and_returns_video(
 def test_download_unknown_video_returns_404(db_session) -> None:
     with TestClient(app) as client:
         response = client.post(f"/api/v1/videos/{uuid.uuid4()}/download")
+    assert response.status_code == 404
+
+
+async def _seed_video(db_session, *, status: str) -> tuple[uuid.UUID, uuid.UUID]:
+    """Seeds a partner/source/video directly via the repository layer so
+    review-flow tests don't need to run discovery/download through the API.
+    """
+    partner = Partner(name="Video Review API Test Partner")
+    db_session.add(partner)
+    await db_session.commit()
+
+    source = Source(
+        partner_id=partner.id,
+        platform=Platform.INSTAGRAM,
+        profile_url="https://www.instagram.com/reviewhandle/",
+        external_id="reviewhandle",
+        is_active=True,
+    )
+    db_session.add(source)
+    await db_session.commit()
+    await db_session.refresh(source)
+
+    video = await video_repository.create(
+        db_session,
+        source_id=source.id,
+        external_id="1",
+        source_url="https://www.instagram.com/p/review1/",
+    )
+    video.status = VideoStatus(status)
+    await db_session.commit()
+    await db_session.refresh(video)
+    return video.id, source.id
+
+
+async def test_list_videos_returns_empty_list_when_none_exist(db_session) -> None:
+    with TestClient(app) as client:
+        response = client.get("/api/v1/videos")
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+async def test_list_videos_filters_by_status(db_session) -> None:
+    downloaded_id, _ = await _seed_video(db_session, status="downloaded")
+
+    with TestClient(app) as client:
+        response = client.get("/api/v1/videos", params={"status": "downloaded"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [v["id"] for v in body] == [str(downloaded_id)]
+
+
+async def test_list_videos_filters_by_source_id(db_session) -> None:
+    video_id, source_id = await _seed_video(db_session, status="discovered")
+
+    with TestClient(app) as client:
+        response = client.get("/api/v1/videos", params={"source_id": str(source_id)})
+        other_response = client.get("/api/v1/videos", params={"source_id": str(uuid.uuid4())})
+
+    assert response.status_code == 200
+    assert [v["id"] for v in response.json()] == [str(video_id)]
+    assert other_response.json() == []
+
+
+async def test_get_video_returns_video(db_session) -> None:
+    video_id, _ = await _seed_video(db_session, status="downloaded")
+
+    with TestClient(app) as client:
+        response = client.get(f"/api/v1/videos/{video_id}")
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(video_id)
+
+
+def test_get_unknown_video_returns_404(db_session) -> None:
+    with TestClient(app) as client:
+        response = client.get(f"/api/v1/videos/{uuid.uuid4()}")
+    assert response.status_code == 404
+
+
+async def test_accept_video_from_downloaded_returns_200(db_session) -> None:
+    video_id, _ = await _seed_video(db_session, status="downloaded")
+
+    with TestClient(app) as client:
+        response = client.post(f"/api/v1/videos/{video_id}/accept")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "accepted"
+
+
+async def test_reject_video_from_downloaded_returns_200(db_session) -> None:
+    video_id, _ = await _seed_video(db_session, status="downloaded")
+
+    with TestClient(app) as client:
+        response = client.post(f"/api/v1/videos/{video_id}/reject")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "rejected"
+
+
+async def test_accept_video_not_yet_downloaded_returns_409(db_session) -> None:
+    video_id, _ = await _seed_video(db_session, status="discovered")
+
+    with TestClient(app) as client:
+        response = client.post(f"/api/v1/videos/{video_id}/accept")
+
+    assert response.status_code == 409
+
+
+def test_accept_unknown_video_returns_404(db_session) -> None:
+    with TestClient(app) as client:
+        response = client.post(f"/api/v1/videos/{uuid.uuid4()}/accept")
+    assert response.status_code == 404
+
+
+def test_reject_unknown_video_returns_404(db_session) -> None:
+    with TestClient(app) as client:
+        response = client.post(f"/api/v1/videos/{uuid.uuid4()}/reject")
     assert response.status_code == 404

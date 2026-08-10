@@ -154,6 +154,61 @@ Rules:
 
 ## Current Milestone / Status
 
+**Milestone 7 — Video Filter / Review**
+(branch: `feature/instagram-discovery`)
+
+- Lets a human reviewer list already-discovered/downloaded videos and mark
+  each `ACCEPTED` or `REJECTED`, so a later milestone can filter on
+  `status == ACCEPTED` before continuing. No AI filtering, processing,
+  publishing, or dashboard UI was added — purely the review gate.
+- `VideoStatus` (`app/models/enums.py`) gained two members, `ACCEPTED` and
+  `REJECTED`, added between `DOWNLOADED` and `PROCESSING`. New migration
+  `ce09941570ff_add_video_review_statuses.py` (`down_revision =
+  716d527fc208`) does `ALTER TYPE video_status ADD VALUE` for both — native
+  Postgres enums have no `DROP VALUE`, so its `downgrade()` swaps in a
+  freshly built enum with the original 7 values (dropping/reapplying the
+  column's `server_default` around the type swap, since a default tied to
+  the old type can't be auto-cast). This downgrade fails if any row is
+  currently `ACCEPTED`/`REJECTED` — acceptable for a destructive downgrade,
+  verified via an explicit `alembic downgrade -1` / `upgrade head`
+  round-trip against a real Postgres instance.
+- A review decision is **reversible**: accept/reject both work from
+  `DOWNLOADED`, `ACCEPTED`, or `REJECTED` (a reviewer can change their
+  mind), and re-applying the same decision is a no-op. Any other status
+  (`DISCOVERED`, `QUEUED`, `DOWNLOADING`, `PROCESSING`, `PROCESSED`,
+  `FAILED`) → `409 Conflict` — you can't review a file that hasn't been
+  downloaded yet.
+- New `app/services/video_service.py` (mirrors `source_service.py`'s CRUD
+  role for `Video`, keeping `download_service.py` focused solely on the
+  download action): `list_videos`, `get_video_or_404`, `accept_video`,
+  `reject_video`. Deliberately does **not** create a `ProcessingJob` —
+  accept/reject is a synchronous, always-succeeds-or-409s status update,
+  not a background operation with retry/failure semantics.
+  `ProcessingJobType.FILTER` stays reserved for a future *automated*
+  filtering milestone, which this one explicitly excludes.
+- `app/repositories/video_repository.py` gained `list_videos(status,
+  source_id, limit, offset)`, ordered by `discovered_at` ascending (a
+  FIFO review queue) — the only paginated list endpoint in the codebase so
+  far, since it's the first one meant to be worked through as a queue
+  rather than fully enumerated.
+- `app/api/videos.py` gained `GET /api/v1/videos` (list/filter),
+  `GET /api/v1/videos/{id}` (single video), `POST /api/v1/videos/{id}/accept`,
+  and `POST /api/v1/videos/{id}/reject` — all thin routes delegating to
+  `video_service`, matching the existing `POST /videos/{id}/download`
+  action-endpoint style (no request body) rather than a generic PATCH.
+  `VideoRead` (`app/schemas/video.py`) needed no changes — it already
+  exposed every field a reviewer needs.
+- Tests: `tests/test_video_service.py` (new, direct service calls against
+  `db_session`, same style as `test_download_service.py`) covers
+  listing/filtering/pagination and every accept/reject transition
+  (success, idempotent re-decision, reversal, 409 for each non-reviewable
+  status, 404); `tests/test_videos_api.py` extended with full `TestClient`
+  round trips for the four new endpoints.
+- Explicitly NOT implemented this milestone: AI filtering, video
+  transformation, publishing, scheduling, dashboard UI, TikTok/Facebook
+  work, or reviewer identity/reason fields on `Video` (only
+  `TimestampMixin`'s `updated_at` records when a decision changed).
+
 **Milestone 6 — Video Download Pipeline**
 (branch: `feature/instagram-discovery`)
 

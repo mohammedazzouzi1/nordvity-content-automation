@@ -40,3 +40,10 @@ class TikTokProvider(SocialProvider):
         raise ProviderNotImplementedError(
             "TikTok video metadata fetching is not implemented yet."
         )
+
+    async def get_video_download_url(
+        self, source: "Source", external_id: str, source_url: str
+    ) -> str:
+        raise ProviderNotImplementedError(
+            "TikTok video download is not implemented yet."
+        )

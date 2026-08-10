@@ -113,3 +113,13 @@ class SocialProvider(ABC):
         self, source: "Source", external_id: str
     ) -> DiscoveredVideo:
         """Fetches metadata for a single, already-known video."""
+
+    @abstractmethod
+    async def get_video_download_url(
+        self, source: "Source", external_id: str, source_url: str
+    ) -> str:
+        """Resolves a direct, downloadable file URL for an already-known
+        video. Resolved on demand rather than stored: platform CDN URLs are
+        typically short-lived/signed, so caching one on the Video row would
+        go stale.
+        """

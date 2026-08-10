@@ -40,3 +40,10 @@ class FacebookProvider(SocialProvider):
         raise ProviderNotImplementedError(
             "Facebook video metadata fetching is not implemented yet."
         )
+
+    async def get_video_download_url(
+        self, source: "Source", external_id: str, source_url: str
+    ) -> str:
+        raise ProviderNotImplementedError(
+            "Facebook video download is not implemented yet."
+        )

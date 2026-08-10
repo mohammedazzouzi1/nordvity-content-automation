@@ -253,3 +253,62 @@ async def test_scraper_sends_no_authentication_headers_or_cookies():
     headers = captured["headers"]
     assert "cookie" not in headers
     assert "authorization" not in headers
+
+
+# --- get_video_download_url ------------------------------------------------
+
+
+def _post_html(*, video_url: str | None) -> str:
+    shortcode_media: dict = {"is_video": video_url is not None}
+    if video_url is not None:
+        shortcode_media["video_url"] = video_url
+    shared_data = {
+        "entry_data": {"PostPage": [{"graphql": {"shortcode_media": shortcode_media}}]}
+    }
+    return f"<html><body><script>window._sharedData = {json.dumps(shared_data)};</script></body></html>"
+
+
+_PERMALINK = "https://www.instagram.com/p/abc123/"
+
+
+async def test_get_video_download_url_returns_video_url():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == _PERMALINK
+        return httpx.Response(
+            200, text=_post_html(video_url="https://cdn.example.com/video.mp4")
+        )
+
+    url = await _client(handler).get_video_download_url(_PERMALINK)
+    assert url == "https://cdn.example.com/video.mp4"
+
+
+async def test_get_video_download_url_non_video_post_raises_data_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=_post_html(video_url=None))
+
+    with pytest.raises(ProviderDataError):
+        await _client(handler).get_video_download_url(_PERMALINK)
+
+
+async def test_get_video_download_url_rejects_invalid_permalink_before_request():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("should not send a request for an invalid permalink")
+
+    with pytest.raises(ProviderDataError):
+        await _client(handler).get_video_download_url("https://evil.example.com/not-instagram")
+
+
+async def test_get_video_download_url_missing_post_data_raises_data_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html><body>nothing here</body></html>")
+
+    with pytest.raises(ProviderDataError):
+        await _client(handler).get_video_download_url(_PERMALINK)
+
+
+async def test_get_video_download_url_network_failure_raises_unavailable_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    with pytest.raises(ProviderUnavailableError):
+        await _client(handler).get_video_download_url(_PERMALINK)

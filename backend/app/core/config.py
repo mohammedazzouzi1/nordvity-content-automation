@@ -11,6 +11,12 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://postgres:postgres@postgres:5432/nordvity"
     redis_url: str = "redis://redis:6379/0"
 
+    # Local filesystem root for downloaded video files (see
+    # app/storage/local_storage.py). Docker Compose mounts the repo-root
+    # storage/ directory to this same relative path in both the backend
+    # and worker containers.
+    storage_path: str = "./storage"
+
     # Instagram Business Discovery API credentials (see
     # app/providers/social/instagram_client.py). NOT used by the current
     # discovery flow, which scrapes public profile pages instead (see

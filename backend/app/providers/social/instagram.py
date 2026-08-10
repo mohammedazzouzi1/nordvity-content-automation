@@ -19,7 +19,10 @@ the same raw item shape (id, media_type, permalink, caption, timestamp)
 that `_to_discovered_video` below maps into `DiscoveredVideo`.
 
 `fetch_video_metadata` has no supported implementation on either path yet
-and keeps raising `ProviderNotImplementedError`.
+and keeps raising `ProviderNotImplementedError`. `get_video_download_url`
+resolves a direct, downloadable file URL for an already-discovered video on
+demand (never stored — platform CDN URLs are typically short-lived); only
+the scraping client implements it today.
 """
 from __future__ import annotations
 
@@ -98,6 +101,20 @@ class InstagramProvider(SocialProvider):
             "Instagram does not support fetching a single media object directly "
             "for an account we don't own — only bulk discover_videos is supported."
         )
+
+    async def get_video_download_url(
+        self, source: "Source", external_id: str, source_url: str
+    ) -> str:
+        # Only the scraping client can resolve a video file URL today. The
+        # retained API client (instagram_client.InstagramClient) is left
+        # untouched by this milestone — deliberately not extended here.
+        client = self._client()
+        if not isinstance(client, InstagramScrapingClient):
+            raise ProviderNotImplementedError(
+                "Video download URL resolution is only implemented for the "
+                "scraping discovery client."
+            )
+        return await client.get_video_download_url(source_url)
 
     @staticmethod
     def _require_username(source: "Source") -> str:

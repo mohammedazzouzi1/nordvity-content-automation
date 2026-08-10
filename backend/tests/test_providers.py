@@ -71,3 +71,12 @@ async def test_provider_fetch_video_metadata_not_implemented(platform):
     provider = get_provider(platform)
     with pytest.raises(ProviderNotImplementedError):
         await provider.fetch_video_metadata(source=None, external_id="abc")
+
+
+@pytest.mark.parametrize("platform", NOT_YET_IMPLEMENTED_PLATFORMS)
+async def test_provider_get_video_download_url_not_implemented(platform):
+    provider = get_provider(platform)
+    with pytest.raises(ProviderNotImplementedError):
+        await provider.get_video_download_url(
+            source=None, external_id="abc", source_url="https://example.com/p/abc/"
+        )

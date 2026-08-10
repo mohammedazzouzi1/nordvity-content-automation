@@ -205,3 +205,42 @@ async def test_discover_videos_without_username_raises_data_error():
     provider = InstagramProvider()
     with pytest.raises(ProviderDataError):
         await provider.discover_videos(_FakeSource(external_id=None))
+
+
+async def test_get_video_download_url_delegates_to_scraping_client():
+    permalink = "https://www.instagram.com/p/abc123/"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == permalink
+        shared_data = {
+            "entry_data": {
+                "PostPage": [
+                    {
+                        "graphql": {
+                            "shortcode_media": {
+                                "is_video": True,
+                                "video_url": "https://cdn.example.com/video.mp4",
+                            }
+                        }
+                    }
+                ]
+            }
+        }
+        return httpx.Response(200, text=f"<script>window._sharedData = {json.dumps(shared_data)};</script>")
+
+    url = await _provider(handler).get_video_download_url(
+        _FakeSource(), external_id="123", source_url=permalink
+    )
+    assert url == "https://cdn.example.com/video.mp4"
+
+
+async def test_get_video_download_url_not_implemented_for_api_client():
+    """Regression guard: switching InstagramProvider to the retained API
+    client must not silently pretend to support download-URL resolution —
+    that path is deliberately untouched by this milestone."""
+    api_client = InstagramClient(access_token="tok", business_account_id="biz-123")
+    provider = InstagramProvider(client=api_client)
+    with pytest.raises(ProviderNotImplementedError):
+        await provider.get_video_download_url(
+            _FakeSource(), external_id="123", source_url="https://ig/p/abc/"
+        )

@@ -11,17 +11,20 @@ platforms, with AI assistance along the way.
 **MVP under active development.** Completed so far: project bootstrap
 (Milestone 1), local Docker infrastructure (Milestone 2), a database
 foundation (Milestone 3), a social sources & content ingestion foundation
-(Milestone 4), and real Instagram content discovery (Milestone 5) — source
-management, a provider abstraction for Instagram/TikTok/Facebook, URL
-validation/normalization, a discovery service that persists deduplicated
-`Video` rows, and a real Instagram integration that **scrapes the public
-profile pages of explicitly, manually configured Sources** (product
-decision — see "Social Sources & Content Ingestion" below). **No
-downloading, video processing, or publishing has been implemented yet, and
-TikTok/Facebook discovery is still not implemented** — see that section for
-exactly what's real, including how Instagram accounts are selected and an
-important limitation on private accounts. No authentication, AI, or
-analytics either.
+(Milestone 4), real Instagram content discovery (Milestone 5), and a video
+download pipeline (Milestone 6) — source management, a provider
+abstraction for Instagram/TikTok/Facebook, URL validation/normalization, a
+discovery service that persists deduplicated `Video` rows, a real
+Instagram integration that **scrapes the public profile pages of
+explicitly, manually configured Sources** (product decision — see "Social
+Sources & Content Ingestion" below), and a download service that fetches
+an already-discovered video's file and stores it locally (see "Video
+Download Pipeline" below). **No filtering/review, AI, video processing
+beyond downloading, or publishing has been implemented yet, and
+TikTok/Facebook discovery/download is still not implemented** — see the
+relevant sections below for exactly what's real, including how Instagram
+accounts are selected and an important limitation on private accounts. No
+authentication or analytics either.
 
 ## Architecture Overview
 
@@ -52,17 +55,17 @@ Local development is orchestrated with Docker Compose.
 /
 ├── backend/            # FastAPI application
 │   ├── app/
-│   │   ├── api/             # route definitions (health, partners)
+│   │   ├── api/             # route definitions (health, partners, sources, videos)
 │   │   ├── core/             # config, settings
 │   │   ├── db/                 # SQLAlchemy declarative base, async engine/session, get_db
 │   │   ├── models/              # SQLAlchemy models + enums
 │   │   ├── schemas/              # Pydantic schemas
 │   │   ├── repositories/          # data-access functions per model
-│   │   ├── services/               # business logic (validation, orchestration)
+│   │   ├── services/               # business logic (ingestion, download, ...)
 │   │   ├── providers/               # social platform provider abstraction
 │   │   │   └── social/               # base contract + instagram/tiktok/facebook + registry + instagram_scraping_client (current) + instagram_client (future API adapter)
-│   │   ├── workers/                  # background jobs / Celery tasks
-│   │   ├── storage/                   # storage access layer
+│   │   ├── workers/                  # background jobs / Celery tasks (ingestion, download)
+│   │   ├── storage/                   # local video file storage (local_storage.py)
 │   │   └── main.py                    # app entry point
 │   ├── alembic/          # migration environment + versions/
 │   ├── alembic.ini
@@ -251,15 +254,17 @@ alembic revision --autogenerate -m "message"   # generate a new migration
 ## Social Sources & Content Ingestion
 
 **Conceptual workflow:** `Partner → Source → discover videos → download →
-filter/process → publish`. Milestones 4–5 build the "discover videos" step.
+filter/process → publish`. Milestones 4–5 build the "discover videos" step;
+Milestone 6 builds "download" (see "Video Download Pipeline" below).
 
 **Provider abstraction** (`backend/app/providers/social/`) — a
 `SocialProvider` contract (`validate_source`, `fetch_source_metadata`,
-`discover_videos`, `fetch_video_metadata`) implemented once per platform
-(Instagram, TikTok, Facebook), selected via `providers/social/registry.py`.
-This is the only seam that's allowed to know how a platform's URLs/content
-are shaped — API routes never talk to providers or the database directly
-(`API → service → provider → repository`).
+`discover_videos`, `fetch_video_metadata`, `get_video_download_url`)
+implemented once per platform (Instagram, TikTok, Facebook), selected via
+`providers/social/registry.py`. This is the only seam that's allowed to
+know how a platform's URLs/content are shaped — API routes never talk to
+providers or the database directly (`API → service → provider →
+repository`).
 
 **What's real vs. not, per provider:**
 
@@ -269,6 +274,7 @@ are shaped — API routes never talk to providers or the database directly
 | `discover_videos` | ✅ via scraping, manually-configured accounts only — see below | ❌ `ProviderNotImplementedError` |
 | `fetch_source_metadata` | ✅ via scraping — see below | ❌ `ProviderNotImplementedError` |
 | `fetch_video_metadata` | ❌ *(no single-post fetch on either path — see below)* | ❌ `ProviderNotImplementedError` |
+| `get_video_download_url` | ✅ via scraping only (not the retained API client) — see "Video Download Pipeline" | ❌ `ProviderNotImplementedError` |
 
 ### Instagram: what's actually discoverable
 
@@ -364,6 +370,78 @@ scraping path):
 INSTAGRAM_ACCESS_TOKEN=... INSTAGRAM_BUSINESS_ACCOUNT_ID=... INSTAGRAM_LIVE_TEST_USERNAME=... \
   pytest -m integration tests/test_instagram_live.py
 ```
+
+## Video Download Pipeline
+
+Given an already-discovered `Video` row (`status=DISCOVERED`), fetches the
+real video file and stores it locally, so a later milestone can
+filter/review it before republishing. This is the "download" step of the
+`discover → download → filter/process → publish` flow — filtering/review,
+AI, and publishing are not built yet.
+
+**Endpoint:** `POST /api/v1/videos/{video_id}/download` (`backend/app/api/videos.py`)
+runs synchronously in the request (same as `POST /sources/{id}/ingest`)
+and returns the updated `Video` (`VideoRead` schema). Re-downloading an
+already-`DOWNLOADED` video is a no-op — it returns the existing row without
+re-fetching. There is no video-listing endpoint yet; that belongs to the
+next ("filter/review") milestone.
+
+**How the file URL is resolved:** `SocialProvider.get_video_download_url`
+is resolved **on demand, never persisted** — platform CDN URLs are
+typically short-lived/signed, so caching one on the `Video` row would go
+stale. For Instagram, `InstagramScrapingClient.get_video_download_url`
+issues one more plain, unauthenticated `GET` — this time at the post's own
+permalink page — and extracts the `video_url` Instagram embeds in that
+page's data for public video posts. Same posture as profile scraping: no
+login, cookies, proxy rotation, or CAPTCHA solving; a non-video post is a
+controlled `ProviderDataError`, not a guess. This capability is **not**
+available on the retained Business Discovery API client
+(`InstagramClient`) — `InstagramProvider` only delegates to it when the
+scraping client is in use, and raises `ProviderNotImplementedError`
+otherwise.
+
+**Storage** (`backend/app/storage/local_storage.py`) — pure filesystem
+layer, no network code. Files land at
+`{STORAGE_PATH}/{platform}/{source_external_id}/{video_id}.{ext}`
+(`STORAGE_PATH` from `.env.example`, mounted into the `backend`/`worker`
+containers via `docker-compose.yml`). Bytes are streamed to a temp file,
+hashed (sha256) and sized while writing, then atomically renamed into
+place — a crash mid-download never leaves a partial file where a real one
+is expected. `duration_seconds` is deliberately left unset; extracting it
+needs `ffprobe`/a new dependency, out of scope for this milestone.
+
+**Download service** (`backend/app/services/download_service.py`)
+orchestrates: load `Video` + `Source` → short-circuit if already
+downloaded → resolve provider → resolve the download URL → stream the file
+itself (a platform-agnostic CDN fetch — not provider-specific logic) →
+persist `local_path`/`checksum`/`file_size_bytes`/`status=DOWNLOADED`.
+Every attempt is tracked via a `ProcessingJob(job_type=DOWNLOAD)`
+(`backend/app/repositories/processing_job_repository.py`), marked
+running/completed/failed with an `error_message` on failure.
+
+**Error mapping** (same ladder `ingestion_service` uses, applied here too):
+
+| Condition | HTTP status |
+|---|---|
+| Video not found | 404 |
+| No download capability for this platform/client (TikTok/Facebook, or Instagram's retained API client) | 501 |
+| Malformed/unexpected post data, or the download itself failed with a 4xx | 502 |
+| Video file host rate-limited, errored (5xx), or was unreachable/timed out | 503 |
+
+**Background jobs:** `app/workers/download_tasks.py` mirrors
+`ingestion_tasks.py` — a minimal Celery task
+(`app.workers.download_video`) wrapping the download service, not yet
+wired into the API (the endpoint still runs synchronously). Extension
+point for a future async milestone, added now only because Celery/Redis
+infrastructure already exists.
+
+**Testing:** `tests/test_storage.py` (filesystem, under pytest's
+`tmp_path`, never the real repo `storage/` directory),
+`tests/test_download_service.py` (real provider/repositories/DB, HTTP
+mocked via `httpx.MockTransport`), and `tests/test_videos_api.py` (full
+`TestClient` run, transports and `STORAGE_PATH` monkeypatched) — no test
+touches real Instagram, the real filesystem outside `tmp_path`, or any
+login/session/proxy bypass mechanism.
 
 ## Git Workflow
 

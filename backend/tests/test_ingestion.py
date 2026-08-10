@@ -44,6 +44,9 @@ class FakeProvider(SocialProvider):
     async def fetch_video_metadata(self, source, external_id):
         raise ProviderNotImplementedError("not used in these tests")
 
+    async def get_video_download_url(self, source, external_id, source_url):
+        raise ProviderNotImplementedError("not used in these tests")
+
 
 async def _make_source(db_session, platform: Platform = Platform.INSTAGRAM) -> Source:
     partner = Partner(name="Ingestion Test Partner")

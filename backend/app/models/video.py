@@ -26,6 +26,7 @@ from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 from app.models.enums import VideoStatus, video_status_enum
 
 if TYPE_CHECKING:
+    from app.models.ai_evaluation import AIEvaluation
     from app.models.processing_job import ProcessingJob
     from app.models.publication import Publication
     from app.models.source import Source
@@ -65,6 +66,14 @@ class Video(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     checksum: Mapped[str | None] = mapped_column(String(128), nullable=True)
     duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     file_size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # The transformed (normalized format/codec/resolution), publication-
+    # ready output -- see app/services/transform_service.py. Mirrors the
+    # local_path/checksum/file_size_bytes trio above exactly; both sets
+    # coexist on the same row since the original download is never
+    # overwritten, only ever read from.
+    transformed_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    transformed_checksum: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    transformed_file_size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     source: Mapped["Source"] = relationship(back_populates="videos")
     processing_jobs: Mapped[list["ProcessingJob"]] = relationship(
@@ -73,3 +82,16 @@ class Video(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     publications: Mapped[list["Publication"]] = relationship(
         back_populates="video", lazy="selectin"
     )
+    ai_evaluations: Mapped[list["AIEvaluation"]] = relationship(
+        back_populates="video",
+        lazy="selectin",
+        order_by="desc(AIEvaluation.created_at)",
+    )
+
+    @property
+    def latest_ai_evaluation(self) -> "AIEvaluation | None":
+        """Most recent evaluation, or None if this video has never been AI
+        filtered. `ai_evaluations` is already ordered newest-first, so this
+        is a cheap read of an already-loaded (lazy="selectin") collection --
+        no extra query."""
+        return self.ai_evaluations[0] if self.ai_evaluations else None

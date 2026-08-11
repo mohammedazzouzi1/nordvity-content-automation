@@ -37,6 +37,28 @@ def build_video_path(
     )
 
 
+def build_transformed_path(original_path: str | Path) -> Path:
+    """Destination for a video's transformed output -- alongside the
+    original download, never overwriting it. Always `.mp4` regardless of
+    the original's extension, since transform_video always outputs an
+    H.264/AAC MP4 container."""
+    original = Path(original_path)
+    return original.with_name(f"{original.stem}_transformed.mp4")
+
+
+def hash_file(path: str | Path) -> tuple[str, int]:
+    """Returns (sha256_hex, size_bytes) for an already-written file --
+    used after transform_video writes its output directly (unlike
+    write_stream, which hashes while streaming)."""
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
 async def write_stream(
     dest_path: Path, chunks: AsyncIterator[bytes]
 ) -> tuple[str, int]:

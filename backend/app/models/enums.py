@@ -23,6 +23,10 @@ class VideoStatus(str, enum.Enum):
     QUEUED = "queued"
     DOWNLOADING = "downloading"
     DOWNLOADED = "downloaded"
+    AI_APPROVED = "ai_approved"
+    AI_REJECTED = "ai_rejected"
+    AI_REVIEW_REQUIRED = "ai_review_required"
+    AI_FAILED = "ai_failed"
     ACCEPTED = "accepted"
     REJECTED = "rejected"
     PROCESSING = "processing"
@@ -34,6 +38,23 @@ class ProcessingJobType(str, enum.Enum):
     DOWNLOAD = "download"
     FILTER = "filter"
     TRANSFORM = "transform"
+
+
+class AIDecision(str, enum.Enum):
+    """The outcome of one AI evaluation run for a Video.
+
+    Distinct from VideoStatus's mirrored AI_* members: this is the
+    evaluation's own recorded result (AIEvaluation.decision), while
+    VideoStatus is the video's current pipeline position. AI_FAILED
+    covers both "the model itself declined/errored on this content" and
+    is also what the video status becomes if the FILTER job's own
+    execution fails unexpectedly (see ai_filter_service.py).
+    """
+
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    REVIEW_REQUIRED = "review_required"
+    FAILED = "failed"
 
 
 class ProcessingJobStatus(str, enum.Enum):
@@ -75,6 +96,12 @@ processing_job_status_enum = SqlEnum(
 publication_status_enum = SqlEnum(
     PublicationStatus,
     name="publication_status",
+    native_enum=True,
+    values_callable=_values,
+)
+ai_decision_enum = SqlEnum(
+    AIDecision,
+    name="ai_decision",
     native_enum=True,
     values_callable=_values,
 )

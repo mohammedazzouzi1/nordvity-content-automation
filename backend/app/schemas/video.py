@@ -5,6 +5,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict
 
 from app.models.enums import VideoStatus
+from app.schemas.ai_evaluation import AIEvaluationRead
 
 
 class VideoRead(BaseModel):
@@ -22,5 +23,12 @@ class VideoRead(BaseModel):
     checksum: str | None
     duration_seconds: int | None
     file_size_bytes: int | None
+    transformed_path: str | None
+    transformed_checksum: str | None
+    transformed_file_size_bytes: int | None
     created_at: datetime
     updated_at: datetime
+    # Read from Video.latest_ai_evaluation (a Python property over the
+    # already-loaded, lazy="selectin" ai_evaluations collection) -- never an
+    # extra query. None if this video has never been AI filtered.
+    latest_ai_evaluation: AIEvaluationRead | None

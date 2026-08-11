@@ -11,20 +11,25 @@ platforms, with AI assistance along the way.
 **MVP under active development.** Completed so far: project bootstrap
 (Milestone 1), local Docker infrastructure (Milestone 2), a database
 foundation (Milestone 3), a social sources & content ingestion foundation
-(Milestone 4), real Instagram content discovery (Milestone 5), and a video
-download pipeline (Milestone 6) — source management, a provider
-abstraction for Instagram/TikTok/Facebook, URL validation/normalization, a
-discovery service that persists deduplicated `Video` rows, a real
-Instagram integration that **scrapes the public profile pages of
-explicitly, manually configured Sources** (product decision — see "Social
-Sources & Content Ingestion" below), and a download service that fetches
-an already-discovered video's file and stores it locally (see "Video
-Download Pipeline" below). **No filtering/review, AI, video processing
-beyond downloading, or publishing has been implemented yet, and
-TikTok/Facebook discovery/download is still not implemented** — see the
-relevant sections below for exactly what's real, including how Instagram
-accounts are selected and an important limitation on private accounts. No
-authentication or analytics either.
+(Milestone 4), real Instagram content discovery (Milestone 5), a video
+download pipeline (Milestone 6), human review (Milestone 7), async
+download/ingestion via Celery (Milestones 8–9), a Next.js operator
+dashboard (Milestone 10), and AI content filtering (Milestone 11) —
+source management, a provider abstraction for Instagram/TikTok/Facebook,
+URL validation/normalization, a discovery service that persists
+deduplicated `Video` rows, a real Instagram integration that **scrapes
+the public profile pages of explicitly, manually configured Sources**
+(product decision — see "Social Sources & Content Ingestion" below), an
+async download service that fetches an already-discovered video's file
+and stores it locally (see "Video Download Pipeline" below), and an AI
+filtering stage that evaluates a downloaded video's actual frames (not
+just its caption) via the Anthropic API and feeds — never bypasses — the
+human review queue (see "AI Content Filtering" below). **Video
+transformation and publishing have not been implemented yet, and
+TikTok/Facebook discovery/download/filtering is still not implemented**
+— see the relevant sections below for exactly what's real, including how
+Instagram accounts are selected and an important limitation on private
+accounts. No authentication or analytics either.
 
 ## Architecture Overview
 
@@ -62,10 +67,12 @@ Local development is orchestrated with Docker Compose.
 │   │   ├── schemas/              # Pydantic schemas
 │   │   ├── repositories/          # data-access functions per model
 │   │   ├── services/               # business logic (ingestion, download, ...)
-│   │   ├── providers/               # social platform provider abstraction
-│   │   │   └── social/               # base contract + instagram/tiktok/facebook + registry + instagram_scraping_client (current) + instagram_client (future API adapter)
-│   │   ├── workers/                  # background jobs / Celery tasks (ingestion, download)
+│   │   ├── providers/               # social + AI provider abstractions
+│   │   │   ├── social/                # base contract + instagram/tiktok/facebook + registry + instagram_scraping_client (current) + instagram_client (future API adapter)
+│   │   │   └── ai/                    # base contract + anthropic_provider (current) + registry
+│   │   ├── workers/                  # background jobs / Celery tasks (ingestion, download, AI filter)
 │   │   ├── storage/                   # local video file storage (local_storage.py)
+│   │   ├── media/                     # ffmpeg-based frame extraction for AI filtering
 │   │   └── main.py                    # app entry point
 │   ├── alembic/          # migration environment + versions/
 │   ├── alembic.ini
@@ -442,6 +449,62 @@ mocked via `httpx.MockTransport`), and `tests/test_videos_api.py` (full
 `TestClient` run, transports and `STORAGE_PATH` monkeypatched) — no test
 touches real Instagram, the real filesystem outside `tmp_path`, or any
 login/session/proxy bypass mechanism.
+
+## AI Content Filtering
+
+Given an already-`DOWNLOADED` `Video`, evaluates whether it's suitable for
+Nordvity to republish, then feeds — never bypasses — the human review
+stage below. This is the "AI filtering" step of the `discover → download →
+AI filter → review → process → publish` flow.
+
+**Endpoint:** `POST /api/v1/videos/{video_id}/filter`
+(`backend/app/api/videos.py`) enqueues a `ProcessingJob(job_type=filter)`
+and always returns `202` (same reasoning as `POST /sources/{id}/ingest` —
+there's no "already have the result" case; re-filtering is always
+legitimate). `GET /api/v1/videos/{video_id}/ai-evaluations` lists every
+past evaluation for a video, most-recent-first; `VideoRead.
+latest_ai_evaluation` surfaces the newest one directly so the review queue
+and dashboard don't need an extra fetch per video.
+
+**How evaluation works:** a handful of still frames are sampled evenly
+through the video's duration via `ffmpeg`/`ffprobe`
+(`backend/app/media/frame_extraction.py`) and sent, together with the
+video's caption, to an AI provider — genuinely visual, not a guess from
+caption text alone, since "quality" and "brand suitability" can't be
+honestly judged from a caption. `backend/app/providers/ai/` defines a
+provider-agnostic `AIProvider` contract (mirroring
+`app/providers/social/`'s shape); `AnthropicAIProvider` is the only
+implementation today, using Claude's vision + tool-use to return a
+structured result: a `decision` (`approved`/`rejected`/`review_required`),
+a `confidence`, four 0–1 scores (relevance/quality/brand suitability/
+content suitability), and a short `reasoning`. The brand/content criteria
+sent in every prompt are configurable via `AI_FILTER_BRAND_CRITERIA`, not
+hardcoded.
+
+**AI never bypasses human review.** If the model's own confidence falls
+below `AI_FILTER_CONFIDENCE_THRESHOLD` (default `0.6`), the decision is
+deterministically overridden to `review_required`. Whatever the outcome,
+`Video.status` only ever moves to one of `ai_approved` / `ai_rejected` /
+`ai_review_required` / `ai_failed` — a human still has to accept/reject
+via the existing `POST /videos/{id}/accept` / `.../reject` endpoints,
+which accept a video from any of those four statuses (as well as directly
+from `downloaded`, if AI filtering was skipped) exactly as they already
+accepted `downloaded`/`accepted`/`rejected`.
+
+**Requirements:** `ffmpeg`/`ffprobe` (a system dependency, installed in
+the `backend`/`worker` Docker images via `apt-get`; install separately for
+host-based Option B dev, or point `FFMPEG_BINARY_PATH`/
+`FFPROBE_BINARY_PATH` at them) and `ANTHROPIC_API_KEY` (get one at
+https://console.anthropic.com/ — without it, filtering enqueues normally
+but the job fails cleanly with `AIProviderConfigurationError`, the same
+failure shape as a missing Instagram Business Discovery credential).
+
+**Testing:** frame extraction and the AI-filter-service tests that reach
+it run against a real, tiny `ffmpeg`-synthesized test video under
+`tmp_path` (skipped, not faked, if `ffmpeg`/`ffprobe` aren't available —
+always true in CI/Docker); the AI vendor call itself is always mocked at
+the HTTP transport level (`httpx.MockTransport`), same as every social
+provider test — no test spends real API credits or touches the network.
 
 ## Git Workflow
 

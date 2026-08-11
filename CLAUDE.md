@@ -154,6 +154,334 @@ Rules:
 
 ## Current Milestone / Status
 
+**Milestone 11 — AI Content Filtering**
+(branch: `feature/instagram-discovery`)
+
+- Adds the pipeline stage between download and human review: given an
+  already-`DOWNLOADED` `Video`, an AI provider evaluates it and produces a
+  structured decision that *feeds* the review queue rather than bypassing
+  it. This directly follows the audit-and-stabilize pass done at the start
+  of this milestone, which found and fixed one real regression already
+  present in the uncommitted M9 tree: `backend/requirements.txt` had a
+  leaked prompt string spliced directly into its first line (merged onto
+  `fastapi==0.115.6` with no newline), which would have broken
+  `pip install -r requirements.txt` outright. Fixed by deleting the
+  leaked text; the dependency list itself was untouched. Full backend
+  suite (241/241) and frontend `tsc`/`lint`/`build` were all re-verified
+  clean before any new work started.
+- **Key design decisions**:
+  1. AI evaluation is **visual, not caption-only** — a handful of still
+     frames sampled through the video (`app/media/frame_extraction.py`,
+     via `ffmpeg`/`ffprobe` subprocesses, evenly spaced through the
+     middle 80% of the video's duration) are sent to the AI provider
+     alongside the caption. Judging "quality" or "brand suitability" from
+     caption text alone would not be a genuine evaluation of the video —
+     this was a deliberate rejection of the cheaper caption-only option.
+     `ffmpeg`/`ffprobe` are a new **system** dependency (not a pip
+     package): added to `backend/Dockerfile` via `apt-get install
+     ffmpeg`, with `FFMPEG_BINARY_PATH`/`FFPROBE_BINARY_PATH` settings
+     for host-based (Option B) dev where they may not be on `PATH`.
+  2. **New `app/providers/ai/` abstraction**, mirroring
+     `app/providers/social/`'s shape exactly: an `AIProvider` ABC
+     (`evaluate(frames, caption, platform, criteria) ->
+     AIEvaluationResult`) with the same typed-error taxonomy pattern
+     (`AIProviderConfigurationError`/`AIProviderAuthenticationError`/
+     `AIProviderUnavailableError`/`AIProviderDataError`), a registry
+     (`get_ai_provider()`, keyed on `settings.ai_provider`) for future
+     multi-vendor support, and one concrete implementation,
+     `AnthropicAIProvider` (`anthropic` SDK, added to
+     `requirements.txt`). No AI vendor was previously implied anywhere in
+     the repo (`.env.example` only had a placeholder `AI_PROVIDER_API_KEY`
+     that nothing read) — Anthropic was chosen as the default because
+     nothing else was implied and it's what this environment already
+     builds around; the abstraction itself doesn't hardcode that choice.
+     Structured output is obtained via a single forced tool call
+     (`submit_evaluation`), not by parsing free-form prose — the
+     documented, reliable pattern for structured output from Claude.
+  3. **New `ai_evaluations` table** (`AIEvaluation` model): one row per
+     evaluation *run* (re-running is allowed and keeps history, most
+     recent wins), storing `decision` (own `ai_decision` enum:
+     `approved`/`rejected`/`review_required`/`failed`), `confidence`, four
+     0–1 scores (`relevance_score`/`quality_score`/
+     `brand_suitability_score`/`content_suitability_score`), `reasoning`,
+     and `provider`/`model`. `Video` gained an `ai_evaluations`
+     relationship (`lazy="selectin"`, newest-first) and a
+     `latest_ai_evaluation` Python property reading it — surfaced on
+     `VideoRead` directly (unlike jobs, which stay a separate `GET
+     .../jobs` endpoint) because the review queue needs every card's AI
+     decision at a glance without an N+1 fetch per video.
+  4. **No new job table.** Unlike Milestone 9's `IngestionJob` (source-
+     scoped, genuinely didn't fit the video-scoped `ProcessingJob` FK),
+     AI filtering *is* video-scoped, so it reuses the existing
+     `ProcessingJob(job_type=FILTER)` — that enum member already existed,
+     unused, since the original schema. This is the "extend the existing
+     job architecture, don't build a second one" rule paying off exactly
+     as intended.
+  5. **`VideoStatus` gained four members** — `AI_APPROVED`/`AI_REJECTED`/
+     `AI_REVIEW_REQUIRED`/`AI_FAILED`, inserted between `DOWNLOADED` and
+     `ACCEPTED` — via two migrations (`ac8bd8011595` for the `ALTER TYPE
+     ... ADD VALUE`s, `a26522c0d105` for the `ai_evaluations` table).
+     **These started as one migration and had to be split**: mixing the
+     `ADD VALUE`s with the new table's `CREATE TYPE ai_decision` in a
+     single transaction reproducibly made Postgres report `ai_decision`
+     as already existing on the very next statement, against a verified-
+     empty database — splitting them one-concern-per-migration (matching
+     `ce09941570ff`'s own existing precedent) made it disappear entirely.
+     Separately, `ai_evaluations`' own `decision` enum column had to be
+     declared *inline* in `create_table` (letting SQLAlchemy create the
+     type itself, exactly like the original `716d527fc208` schema
+     migration does for every other enum) rather than via a standalone
+     `sa.Enum(...).create(bind, checkfirst=True)` call first — the latter
+     reproducibly hit the same "already exists" failure even alone in its
+     own migration. Both migrations were round-tripped
+     (`upgrade`/`downgrade -1`/`upgrade`) against a real Postgres 16
+     instance before being trusted.
+  6. **AI never bypasses human review.** `video_service._REVIEWABLE_STATUSES`
+     was extended to accept all four new AI_* statuses (alongside the
+     pre-existing `DOWNLOADED`/`ACCEPTED`/`REJECTED`) — a human can
+     accept/reject a video whether or not it was ever AI filtered, and
+     regardless of what the AI decided. A **confidence threshold**
+     (`settings.ai_filter_confidence_threshold`, default `0.6`) is
+     enforced in `ai_filter_service.execute_ai_filter`, not left to the
+     model: if the model's own reported confidence falls below it, the
+     decision is deterministically overridden to `REVIEW_REQUIRED`
+     regardless of what the model said — a low-confidence "approved"
+     never silently skips review. The brand/content criteria sent in
+     every evaluation prompt are configurable via
+     `settings.ai_filter_brand_criteria` (free text), not hardcoded.
+- `app/services/ai_filter_service.py` follows `download_service.py`'s
+  `enqueue_*`/`execute_*` split exactly, including its hardened-error
+  conventions (an outer catch-all wrapping everything after the
+  not-found checks, `mark_failed` itself wrapped in
+  `try/except Exception: pass` so a secondary failure can't mask the
+  original error). `enqueue_ai_filter` deliberately does **not** set an
+  in-flight `Video.status` marker the way download's `QUEUED`/
+  `DOWNLOADING` do (there was no natural "AI is currently running"
+  status to add without overloading the four outcome statuses) — instead,
+  duplicate-run suppression queries `ProcessingJob` directly for an
+  active `FILTER` job (new `processing_job_repository.get_active_for_video`,
+  mirroring `IngestionJob.get_active_for_source`'s same role). `POST
+  /videos/{id}/filter` is **always 202** — same reasoning as `POST
+  /sources/{id}/ingest`: there's no "already have the result" case,
+  re-filtering is always a legitimate, safe thing to trigger again.
+- New `GET /api/v1/videos/{id}/ai-evaluations` (most-recent-first) mirrors
+  the `/jobs` endpoint's role for full evaluation history.
+- **Frontend**: `Run AI Filter` button on the video detail page and on
+  each still-unfiltered review-queue card; the detail page gained a
+  "Latest AI Evaluation" summary (decision/confidence/scores/reasoning)
+  and a full "AI Evaluation History" list; the "Download Jobs" section
+  was renamed "Jobs" since it now legitimately shows FILTER jobs too
+  (it already listed every `ProcessingJob` regardless of type — no
+  backend change needed). The review queue now fetches all five
+  reviewable statuses in parallel and merges them (no backend contract
+  change) instead of only `downloaded`, and shows each card's AI decision
+  badge/confidence/reasoning inline, with an "override the AI" framing in
+  the page copy — the human decision stays authoritative.
+- **Testing**: `test_frame_extraction.py` and the `execute_ai_filter`
+  half of `test_ai_filter_service.py` run against a real, tiny,
+  `ffmpeg`-synthesized (`lavfi` test pattern) video under `tmp_path` —
+  skipped (not faked) if `ffmpeg`/`ffprobe` aren't resolvable, the same
+  posture as this codebase's `integration` marker for a genuinely
+  unavailable dependency, since CI/Docker always have it. The AI vendor
+  call itself is always faked (`FakeAIProvider`/`httpx.MockTransport`
+  against `AnthropicAIProvider`, exactly like every social provider
+  test) — nothing in the default suite spends real API credits or
+  touches the network. `test_ai_filter_tasks.py` monkeypatches
+  `ai_filter_service.extract_frames`/`get_ai_provider` directly instead
+  of needing `ffmpeg` at all, and — a real bug caught while writing it —
+  needed the `db_session` fixture added purely for its truncate-on-
+  teardown side effect, since the task test manages its own DB session
+  directly (same as `test_download_tasks.py`) and without it, a
+  leftover `ai_approved`-status row survived into the session-scoped
+  `apply_migrations` fixture's final `downgrade to base`, which cannot
+  convert a row still holding one of the four new enum values (by
+  design). Full suite: **289/289** (241 baseline + 48 new).
+- **End-to-end verification**: rebuilt the `backend`/`worker` Docker
+  images (picking up `ffmpeg` + the `anthropic` dependency) and ran the
+  real pipeline through Docker Compose end to end — a real Celery worker
+  extracted real frames from a real seeded video file and correctly
+  failed with a clear `AIProviderConfigurationError` (no
+  `ANTHROPIC_API_KEY` configured in this environment), surfaced all the
+  way to the dashboard's Jobs list, "Latest AI Evaluation" panel, and the
+  review queue's AI badge — and a human could still accept the video
+  straight from `AI_FAILED`, confirmed in a real browser. Note for local
+  dev: running the `frontend` service's `next dev` *inside* Docker
+  Desktop on Windows intermittently 404s on nested dynamic API routes
+  (`/api/videos/[id]/jobs` etc.) due to what appears to be a bind-mount/
+  file-watcher quirk specific to that combination — the same routes work
+  correctly both in `next build` (verified) and when `next dev` runs
+  natively on the host (Option B, verified). Not a code defect; noted
+  here in case it recurs.
+- Explicitly NOT implemented this milestone: video transformation,
+  publishing, dashboard nav restructuring (AI filtering stays folded into
+  the existing Videos/Review pages rather than getting its own nav
+  entry — revisited in the dashboard-completion milestone), TikTok/
+  Facebook AI filtering support (platform-agnostic already, no
+  platform-specific work needed or done), scheduling/automatic
+  triggering of AI filtering (operator-triggered per video, same as
+  ingestion/download), and multi-provider AI support beyond the
+  `AIProvider` abstraction itself (only Anthropic is implemented).
+
+**Milestone 9 — Async Ingestion via Celery**
+(branch: `feature/instagram-discovery`)
+
+- Wires `POST /api/v1/sources/{id}/ingest` onto the Celery worker the same
+  way Milestone 8 did for download: it now enqueues and returns
+  immediately instead of blocking the request. `ingestion_tasks.py` was
+  already registered on the real worker (unlike `download_tasks.py`
+  before Milestone 8 — no `celery_app.py` gap to fix here).
+- **Key design decision**: introduced a separate `IngestionJob` model
+  (new `ingestion_jobs` table) rather than generalizing `ProcessingJob`
+  with a nullable `video_id`/new `source_id`. Every existing
+  `ProcessingJobType` (download/filter/transform) is inherently about one
+  already-known `Video` — that's the model's whole shape, including the
+  `GET /videos/{id}/jobs` endpoint Milestone 8 just built on top of it.
+  Ingestion is source-scoped and *produces* videos rather than being
+  about one, so it doesn't fit that FK; bolting on a nullable/polymorphic
+  FK would have been the first of its kind anywhere in this schema.
+  `IngestionJob.status` reuses `processing_job_status_enum` (the state
+  machine is identical, and `enums.py`'s own docstring already documents
+  sharing one enum type across tables) but has no `job_type` column —
+  there's only one kind of source-scoped job, so a type discriminator
+  would be premature. It also carries `discovered_count`/`created_count`/
+  `duplicate_count`/`failed_count`, populated on completion — the actual
+  result a polling client needs, which `ProcessingJob` has no equivalent
+  for (download doesn't need one; the `Video` row itself is the result).
+- `app/services/ingestion_service.py` split `ingest_source` into
+  `enqueue_ingestion` (fast synchronous half: 404/409 checks unchanged,
+  short-circuits if an `IngestionJob` is already `PENDING`/`RUNNING` for
+  the source — not a correctness guard, ingestion is already safe to
+  re-run via existing dedup, purely to avoid redundant scraping — then
+  `celery_app.send_task("app.workers.ingest_source", ...)` by task name,
+  same circular-import reasoning as `download_service`) and
+  `execute_ingestion` (the discover/dedup/persist loop, unchanged, plus a
+  re-check of `source.is_active` since a real time gap now exists between
+  enqueue and worker pickup that didn't exist when this was synchronous).
+- `POST /sources/{id}/ingest` is **always `202`** now (never `200`) —
+  unlike download, there's no "already have the result, use it now" case:
+  a completed `IngestionJob` is a historical record, and re-ingesting is
+  always a legitimate, safe thing to do again. Returns `IngestionJobRead`
+  (new schema), not `IngestionSummary` anymore — `IngestionSummary` is
+  kept as `execute_ingestion`'s internal return type, feeding
+  `ingestion_job_repository.mark_completed`'s four count columns.
+- New `GET /api/v1/sources/{id}/ingestion-jobs` (most-recent-first) lets a
+  caller see status and, once `COMPLETED`, the actual counts, or
+  `error_message` if `FAILED` — reuses a new `Source.ingestion_jobs`
+  `lazy="selectin"` relationship, same pattern as `Video.processing_jobs`.
+  No flat `GET /api/v1/ingestion-jobs/{id}` — same reasoning Milestone 8
+  used to reject the download equivalent.
+- Broker-enqueue failure handling mirrors `download_service
+  .enqueue_download` exactly: the job (already committed `PENDING`) gets
+  marked `FAILED` with the connectivity error recorded, and the request
+  gets `503`, rather than leaving a job stuck in `PENDING` forever.
+- Migration `666f9ec742c0_add_ingestion_jobs_table.py` reuses the
+  existing `processing_job_status` Postgres enum type (created by the
+  original `716d527fc208` migration for `processing_jobs`) via
+  `postgresql.ENUM(..., create_type=False)` — without that flag Alembic
+  tries to `CREATE TYPE` again and fails with "type already exists";
+  verified via an explicit `alembic downgrade -1` / `upgrade head`
+  round-trip against a real Postgres instance, same discipline Milestone
+  7's enum migration established.
+- Tests never touch a real Celery worker or Redis broker, same
+  established precedent: every path monkeypatches `celery_app.send_task`
+  or calls a task's `.run(...)` directly. `test_ingestion.py` was
+  rewritten around the `enqueue_ingestion`/`execute_ingestion` split (and
+  gained the four count-column assertions); `test_ingestion_task.py`
+  updated for the task's new `job_id` parameter; `test_sources_api.py`,
+  `test_instagram_api.py`, and `test_instagram_ingestion.py` updated for
+  the new `202`/async contract — including `test_videos_api.py`'s
+  cross-milestone download-flow test, which used ingestion as setup and
+  needed the same update. New `test_database.py::test_ingestion_job_
+  linked_to_source` mirrors the existing per-model relationship smoke
+  tests.
+- **Post-implementation review fixes** (same milestone, applied before
+  commit): a production-safety review found two real gaps, both closed:
+  1. `execute_ingestion`/`execute_download` only caught the error types
+     they already mapped (`HTTPException`/`ProviderError`) — any other
+     exception (a bug, an unexpected provider/repository failure)
+     propagated straight out of the Celery task, leaving the job stuck
+     `RUNNING` forever with no `error_message`. Both functions now wrap
+     everything after their not-found (`ValueError`) checks in one more
+     outer `try/except Exception` that marks the job (and, for download,
+     the video) `FAILED` with an `"Unexpected error: ..."` message before
+     re-raising unchanged — an `except HTTPException: raise` ahead of it
+     makes this a no-op for every already-mapped path, so no existing
+     behavior changed. Proven by new tests
+     (`test_execute_ingestion_unexpected_error_marks_job_failed_not_
+     stuck_running`, `test_execute_download_unexpected_error_marks_job_
+     and_video_failed_not_stuck_running`) that inject a plain
+     `RuntimeError` a fake provider raises directly — something neither
+     existing error ladder maps — and assert the job ends up `FAILED`,
+     not `RUNNING`.
+  2. `enqueue_ingestion`'s duplicate-run guard (`get_active_for_source`
+     then `create`) was a plain check-then-act race under real
+     concurrency. New migration
+     `e8a53288dc4a_add_ingestion_jobs_active_unique_index.py` adds a
+     Postgres **partial unique index** — `UNIQUE (source_id) WHERE status
+     IN ('pending', 'running')` via `op.create_index(...,
+     postgresql_where=...)`, since a plain `UniqueConstraint` can't
+     express a `WHERE` clause — making the DB the actual correctness
+     guarantee, not just the app-level check. `enqueue_ingestion` now
+     catches the resulting `IntegrityError` from `create()`, rolls back,
+     and re-queries `get_active_for_source` to return the concurrent
+     winner instead of a raw 500 — no new API contract. **Found and fixed
+     a real bug while wiring this up**: the rollback expires every ORM
+     object in the session (independent of `expire_on_commit`), so the
+     handler must not touch `source.id` afterward — it uses the
+     function's own `source_id` parameter (never tied to ORM state)
+     instead. True concurrent-transaction testing isn't reliable in this
+     codebase's single-connection-per-test architecture, so this is
+     verified deterministically instead: `test_database.py` proves the
+     index itself (two `PENDING`/`RUNNING` rows for one source →
+     `IntegrityError`; two `COMPLETED` rows → no error, proving it's
+     genuinely partial) and `test_ingestion.py` proves the handler by
+     monkeypatching `create()` to insert-then-raise, simulating losing
+     the race deterministically.
+- **Follow-up production-safety review** (same milestone, before commit):
+  a second pass specifically re-investigated the dedup-loop finding
+  flagged by the first review as "deliberately out of scope" — it turned
+  out to be a real, deterministically-reproducible bug in the code being
+  committed, not a hypothetical, so it was fixed rather than left:
+  1. `execute_ingestion`'s dedup loop had the identical "`db.rollback()`
+     then touch a possibly-expired `source.id`" shape as the
+     `enqueue_ingestion` bug above — `except IntegrityError: await
+     db.rollback(); duplicates += 1`, followed by *both* the loop's next
+     iteration *and* the post-loop `IngestionSummary` construction
+     reading `source.id` again. Reproduced on demand by monkeypatching
+     `video_repository.create` so its first call raises `IntegrityError`
+     (simulating a concurrently-created duplicate video) and its second
+     call succeeds for real — confirmed to crash with `MissingGreenlet`
+     against the unfixed code, then confirmed fixed by switching every
+     at-risk read in and after the loop to the `source_id` parameter
+     (same fix shape as `enqueue_ingestion`'s). New test
+     `test_execute_ingestion_integrity_error_mid_loop_does_not_break_
+     later_iterations` proves it, verified against both the broken and
+     fixed code.
+  2. Verified what happens if the catch-all's own `mark_failed()` call
+     itself raises (e.g. the DB connection is the actual problem): a bare
+     `except Exception as exc: await mark_failed(...); raise` would let
+     the *secondary* exception silently replace the *original* one in
+     what propagates (confirmed empirically — reverting the fix makes the
+     wrong exception surface). All three `mark_failed`/`mark_completed`
+     call sites added or touched in this milestone's own diff (both
+     `execute_*` catch-alls, plus `enqueue_ingestion`'s pre-existing
+     broker-failure handler, which shares the file) now wrap the
+     `mark_failed` call in its own `try/except Exception: pass` so a
+     secondary failure can't mask the original error or (for
+     `enqueue_ingestion`) prevent the intended clean `503` from still
+     being raised. `enqueue_download`'s equivalent (Milestone 8, already
+     committed) was left untouched — out of scope, not part of this
+     diff. Proven by two new tests asserting the *original* exception
+     (not `mark_failed`'s) is what a caller actually sees.
+  - Full backend suite: **241/241 passing** after both rounds of fixes,
+    migration `upgrade`/`downgrade -1`/`upgrade` round-tripped again.
+- Explicitly NOT implemented this milestone: generalizing `ProcessingJob`
+  (considered and rejected), a watchdog/timeout for jobs stuck `RUNNING`
+  after a worker crash (not solved for download either), scheduling/
+  periodic automatic ingestion, any change to discovery logic itself,
+  TikTok/Facebook real integration, video transformation, publishing, or
+  the dashboard UI.
+
 **Milestone 8 — Async Video Download via Celery**
 (branch: `feature/instagram-discovery`)
 

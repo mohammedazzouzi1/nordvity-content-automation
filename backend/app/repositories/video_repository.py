@@ -93,3 +93,20 @@ async def update_download_result(
     await db.commit()
     await db.refresh(video)
     return video
+
+
+async def update_transform_result(
+    db: AsyncSession,
+    video: Video,
+    *,
+    transformed_path: str,
+    transformed_checksum: str,
+    transformed_file_size_bytes: int,
+) -> Video:
+    video.transformed_path = transformed_path
+    video.transformed_checksum = transformed_checksum
+    video.transformed_file_size_bytes = transformed_file_size_bytes
+    video.status = VideoStatus.PROCESSED
+    await db.commit()
+    await db.refresh(video)
+    return video

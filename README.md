@@ -258,6 +258,24 @@ alembic revision --autogenerate -m "message"   # generate a new migration
 - `POST /api/v1/sources/{id}/ingest` — trigger discovery for a Source (see
   below)
 
+## Partenaires autorisés
+
+Avant toute automatisation du téléchargement de contenu depuis un compte
+partenaire (voir "Video Download Pipeline" / Jalon 2 du sprint
+growth-hacking), un accord — même informel — doit exister avec ce
+partenaire autorisant Nordvity à réutiliser ses vidéos. Statut par
+partenaire :
+
+| Partenaire | Statut de l'accord | Confirmé le | Confirmé par |
+|---|---|---|---|
+| TODO: nom du partenaire non fourni | Accord confirmé (nature — oral/email/contrat — non précisée) | TODO: date non fournie | TODO: personne/rôle non fourni |
+
+> Cette entrée a été créée sur confirmation verbale qu'un accord existe,
+> mais le nom du partenaire, la nature exacte de l'accord, la date et la
+> personne l'ayant confirmé n'ont pas encore été communiqués. À compléter
+> avant de considérer le Jalon 2 (téléchargement automatique) comme
+> couvert pour ce partenaire.
+
 ## Social Sources & Content Ingestion
 
 **Conceptual workflow:** `Partner → Source → discover videos → download →

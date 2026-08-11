@@ -13,7 +13,12 @@ celery_app = Celery(
     "nordvity",
     broker=settings.redis_url,
     backend=settings.redis_url,
-    include=["app.workers.ingestion_tasks", "app.workers.download_tasks"],
+    include=[
+        "app.workers.ingestion_tasks",
+        "app.workers.download_tasks",
+        "app.workers.ai_filter_tasks",
+        "app.workers.transform_tasks",
+    ],
 )
 
 

@@ -12,6 +12,7 @@
 import hashlib
 import json
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -19,10 +20,12 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
 
+from app.core.config import get_settings
 from app.models.enums import Platform, ProcessingJobStatus, ProcessingJobType, VideoStatus
 from app.models.partner import Partner
 from app.models.processing_job import ProcessingJob
 from app.models.source import Source
+from app.providers.social.base import ProviderNotImplementedError, SocialProvider
 from app.providers.social.instagram import InstagramProvider
 from app.providers.social.instagram_scraping_client import InstagramScrapingClient
 from app.repositories import processing_job_repository, video_repository
@@ -92,6 +95,27 @@ async def _job_for(db_session, video_id: uuid.UUID) -> ProcessingJob:
         select(ProcessingJob).where(ProcessingJob.video_id == video_id)
     )
     return result.scalar_one()
+
+
+class _UnexpectedlyBrokenProvider(SocialProvider):
+    """Raises a plain, non-ProviderError exception from
+    get_video_download_url -- not something the existing `except
+    ProviderError` handler in execute_download maps, so only the outer
+    catch-all can be responsible for marking the job/video FAILED."""
+
+    platform = Platform.INSTAGRAM
+
+    async def fetch_source_metadata(self, source):
+        raise ProviderNotImplementedError("not used in this test")
+
+    async def discover_videos(self, source):
+        raise ProviderNotImplementedError("not used in this test")
+
+    async def fetch_video_metadata(self, source, external_id):
+        raise ProviderNotImplementedError("not used in this test")
+
+    async def get_video_download_url(self, source, external_id, source_url):
+        raise RuntimeError("boom")
 
 
 # --- enqueue_download -------------------------------------------------
@@ -164,6 +188,46 @@ async def test_enqueue_download_short_circuits_when_already_in_flight(
         select(ProcessingJob).where(ProcessingJob.video_id == video_id)
     )
     assert result.scalar_one_or_none() is None
+
+
+@pytest.mark.parametrize("initial_status", IN_FLIGHT_STATUSES)
+async def test_enqueue_download_reclaims_stale_job_from_crashed_worker(
+    db_session, monkeypatch, initial_status
+):
+    """Unlike the bare-status case above (no job row at all, which must
+    keep short-circuiting unconditionally -- see its own test), a video
+    that's in flight *with* an actual DOWNLOAD job whose `updated_at`
+    hasn't moved in longer than stale_job_threshold_seconds is treated as
+    abandoned (its worker most likely crashed): both job and video are
+    reclaimed (FAILED) so a fresh download can be enqueued instead of
+    leaving this video permanently stuck."""
+    source = await _make_source(db_session)
+    video_id = await _make_video(db_session, source, status=initial_status)
+    stale_job = await processing_job_repository.create(
+        db_session, video_id=video_id, job_type=ProcessingJobType.DOWNLOAD
+    )
+    stale_job.status = ProcessingJobStatus.RUNNING if initial_status == VideoStatus.DOWNLOADING else ProcessingJobStatus.PENDING
+    threshold = get_settings().stale_job_threshold_seconds
+    stale_job.updated_at = datetime.now(timezone.utc) - timedelta(seconds=threshold + 1)
+    await db_session.commit()
+
+    calls = []
+    monkeypatch.setattr(celery_app, "send_task", lambda name, kwargs: calls.append((name, kwargs)))
+
+    video = await download_service.enqueue_download(db_session, video_id)
+
+    assert video.status == VideoStatus.QUEUED
+    assert len(calls) == 1
+
+    await db_session.refresh(stale_job)
+    assert stale_job.status == ProcessingJobStatus.FAILED
+    assert "crashed" in stale_job.error_message
+
+    result = await db_session.execute(
+        select(ProcessingJob).where(ProcessingJob.video_id == video_id)
+    )
+    jobs = result.scalars().all()
+    assert len(jobs) == 2
 
 
 async def test_enqueue_download_unknown_video_raises_404(db_session):
@@ -288,6 +352,64 @@ async def test_execute_download_byte_fetch_network_failure_marks_video_failed(db
 
     video = await video_repository.get_by_id(db_session, video_id)
     assert video.status == VideoStatus.FAILED
+
+
+async def test_execute_download_unexpected_error_marks_job_and_video_failed_not_stuck_running(
+    db_session, tmp_path
+):
+    """A plain RuntimeError (not a ProviderError, not an HTTPException) is
+    not something the existing `except ProviderError` handler maps -- it
+    must still be caught by the outer catch-all so the job ends up FAILED
+    (not stuck RUNNING) and the video ends up FAILED (not stuck
+    DOWNLOADING)."""
+    source = await _make_source(db_session)
+    video_id = await _make_video(db_session, source)
+    job = await _make_job(db_session, video_id)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await download_service.execute_download(
+            db_session,
+            video_id,
+            job.id,
+            provider=_UnexpectedlyBrokenProvider(),
+            storage_root=tmp_path,
+        )
+
+    video = await video_repository.get_by_id(db_session, video_id)
+    assert video.status == VideoStatus.FAILED
+    assert video.status != VideoStatus.DOWNLOADING
+
+    failed_job = await _job_for(db_session, video_id)
+    assert failed_job.status == ProcessingJobStatus.FAILED
+    assert failed_job.status != ProcessingJobStatus.RUNNING
+    assert failed_job.error_message is not None
+    assert "boom" in failed_job.error_message
+
+
+async def test_execute_download_original_exception_survives_if_mark_failed_also_fails(
+    db_session, tmp_path, monkeypatch
+):
+    """If the catch-all's own attempt to record the failure (mark_failed)
+    itself raises -- e.g. the DB connection is the actual problem -- the
+    ORIGINAL exception must still be what propagates, not the secondary
+    one, or the real cause would be replaced by a misleading one."""
+    source = await _make_source(db_session)
+    video_id = await _make_video(db_session, source)
+    job = await _make_job(db_session, video_id)
+
+    async def _mark_failed_also_raises(db, job, error_message):
+        raise RuntimeError("mark_failed itself failed")
+
+    monkeypatch.setattr(processing_job_repository, "mark_failed", _mark_failed_also_raises)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await download_service.execute_download(
+            db_session,
+            video_id,
+            job.id,
+            provider=_UnexpectedlyBrokenProvider(),
+            storage_root=tmp_path,
+        )
 
 
 async def test_execute_download_unknown_video_raises_value_error(db_session, tmp_path):

@@ -5,20 +5,26 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
+from app.models.ai_evaluation import AIEvaluation
 from app.models.enums import (
+    AIDecision,
     Platform,
     ProcessingJobStatus,
     ProcessingJobType,
     PublicationStatus,
     VideoStatus,
 )
+from app.models.ingestion_job import IngestionJob
 from app.models.partner import Partner
 from app.models.processing_job import ProcessingJob
 from app.models.publication import Publication
 from app.models.source import Source
 from app.models.video import Video
 
-EXPECTED_TABLES = {"partners", "sources", "videos", "processing_jobs", "publications"}
+EXPECTED_TABLES = {
+    "partners", "sources", "videos", "processing_jobs", "publications", "ingestion_jobs",
+    "ai_evaluations",
+}
 
 
 async def test_database_connection_works(db_session):
@@ -175,6 +181,104 @@ async def test_publication_linked_to_video(db_session):
     fetched_video = result.scalar_one()
     assert len(fetched_video.publications) == 1
     assert fetched_video.publications[0].platform == Platform.FACEBOOK
+
+
+async def test_ingestion_job_linked_to_source(db_session):
+    partner = Partner(name="Acme Media")
+    db_session.add(partner)
+    await db_session.commit()
+    source = Source(
+        partner_id=partner.id, platform=Platform.INSTAGRAM, profile_url="https://instagram.com/acme"
+    )
+    db_session.add(source)
+    await db_session.commit()
+
+    job = IngestionJob(source_id=source.id, status=ProcessingJobStatus.PENDING)
+    db_session.add(job)
+    await db_session.commit()
+    await db_session.refresh(job)
+
+    result = await db_session.execute(select(Source).where(Source.id == source.id))
+    fetched_source = result.scalar_one()
+    assert len(fetched_source.ingestion_jobs) == 1
+    assert fetched_source.ingestion_jobs[0].status == ProcessingJobStatus.PENDING
+
+
+async def test_ai_evaluation_linked_to_video_newest_first(db_session):
+    partner = Partner(name="Acme Media")
+    db_session.add(partner)
+    await db_session.commit()
+    source = Source(
+        partner_id=partner.id, platform=Platform.INSTAGRAM, profile_url="https://instagram.com/acme"
+    )
+    db_session.add(source)
+    await db_session.commit()
+    video = Video(source_id=source.id, external_id="vid-3", source_url="https://a")
+    db_session.add(video)
+    await db_session.commit()
+
+    older = AIEvaluation(
+        video_id=video.id, decision=AIDecision.REVIEW_REQUIRED, provider="fake", model="m1"
+    )
+    db_session.add(older)
+    await db_session.commit()
+
+    newer = AIEvaluation(video_id=video.id, decision=AIDecision.APPROVED, provider="fake", model="m1")
+    db_session.add(newer)
+    await db_session.commit()
+
+    result = await db_session.execute(select(Video).where(Video.id == video.id))
+    fetched_video = result.scalar_one()
+    assert len(fetched_video.ai_evaluations) == 2
+    # Newest first (Video.ai_evaluations' relationship order_by).
+    assert fetched_video.ai_evaluations[0].id == newer.id
+    assert fetched_video.latest_ai_evaluation.id == newer.id
+
+
+async def test_duplicate_active_ingestion_job_per_source_rejected(db_session):
+    """Proves the partial unique index (source_id WHERE status IN
+    pending/running) at the DB level -- the actual correctness guarantee
+    behind enqueue_ingestion's best-effort app-level in-flight check."""
+    partner = Partner(name="Acme Media")
+    db_session.add(partner)
+    await db_session.commit()
+    source = Source(
+        partner_id=partner.id, platform=Platform.INSTAGRAM, profile_url="https://instagram.com/acme2"
+    )
+    db_session.add(source)
+    await db_session.commit()
+
+    db_session.add(IngestionJob(source_id=source.id, status=ProcessingJobStatus.PENDING))
+    await db_session.commit()
+
+    db_session.add(IngestionJob(source_id=source.id, status=ProcessingJobStatus.RUNNING))
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+
+async def test_multiple_terminal_ingestion_jobs_per_source_allowed(db_session):
+    """The unique index is partial (only PENDING/RUNNING) -- a source's
+    ingestion history (repeated COMPLETED/FAILED runs) must not be
+    constrained, or normal repeated ingestion would break."""
+    partner = Partner(name="Acme Media")
+    db_session.add(partner)
+    await db_session.commit()
+    source = Source(
+        partner_id=partner.id, platform=Platform.INSTAGRAM, profile_url="https://instagram.com/acme3"
+    )
+    db_session.add(source)
+    await db_session.commit()
+
+    db_session.add(IngestionJob(source_id=source.id, status=ProcessingJobStatus.COMPLETED))
+    await db_session.commit()
+
+    db_session.add(IngestionJob(source_id=source.id, status=ProcessingJobStatus.COMPLETED))
+    await db_session.commit()  # must not raise
+
+    result = await db_session.execute(select(Source).where(Source.id == source.id))
+    fetched_source = result.scalar_one()
+    assert len(fetched_source.ingestion_jobs) == 2
 
 
 async def test_invalid_foreign_key_rejected(db_session):

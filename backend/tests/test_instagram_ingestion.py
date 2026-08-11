@@ -14,11 +14,12 @@ import pytest
 from fastapi import HTTPException
 
 from app.models.enums import Platform
+from app.models.ingestion_job import IngestionJob
 from app.models.partner import Partner
 from app.models.source import Source
 from app.providers.social.instagram import InstagramProvider
 from app.providers.social.instagram_scraping_client import InstagramScrapingClient
-from app.repositories import video_repository
+from app.repositories import ingestion_job_repository, video_repository
 from app.services import ingestion_service
 
 
@@ -38,6 +39,10 @@ async def _make_instagram_source(db_session, external_id: str = "acmehandle") ->
     await db_session.commit()
     await db_session.refresh(source)
     return source
+
+
+async def _make_job(db_session, source_id) -> IngestionJob:
+    return await ingestion_job_repository.create(db_session, source_id=source_id)
 
 
 def _instagram_provider(handler) -> InstagramProvider:
@@ -85,8 +90,9 @@ async def test_ingestion_creates_videos_from_instagram_discovery(db_session):
             ],
         )
 
-    summary = await ingestion_service.ingest_source(
-        db_session, source.id, provider=_instagram_provider(handler)
+    job = await _make_job(db_session, source.id)
+    summary = await ingestion_service.execute_ingestion(
+        db_session, source.id, job.id, provider=_instagram_provider(handler)
     )
 
     assert summary.discovered == 2
@@ -105,7 +111,10 @@ async def test_ingestion_only_scrapes_the_configured_source_account(db_session):
         requested_paths.append(request.url.path)
         return _profile_response("onlythisaccount", [{"id": "1", "__typename": "GraphVideo", "shortcode": "p1"}])
 
-    await ingestion_service.ingest_source(db_session, source.id, provider=_instagram_provider(handler))
+    job = await _make_job(db_session, source.id)
+    await ingestion_service.execute_ingestion(
+        db_session, source.id, job.id, provider=_instagram_provider(handler)
+    )
 
     assert requested_paths == ["/onlythisaccount/"]
 
@@ -116,11 +125,13 @@ async def test_repeated_ingestion_is_idempotent(db_session):
     def handler(request: httpx.Request) -> httpx.Response:
         return _profile_response("acmehandle", [{"id": "1", "__typename": "GraphVideo", "shortcode": "p1"}])
 
-    first = await ingestion_service.ingest_source(
-        db_session, source.id, provider=_instagram_provider(handler)
+    job1 = await _make_job(db_session, source.id)
+    first = await ingestion_service.execute_ingestion(
+        db_session, source.id, job1.id, provider=_instagram_provider(handler)
     )
-    second = await ingestion_service.ingest_source(
-        db_session, source.id, provider=_instagram_provider(handler)
+    job2 = await _make_job(db_session, source.id)
+    second = await ingestion_service.execute_ingestion(
+        db_session, source.id, job2.id, provider=_instagram_provider(handler)
     )
 
     assert first.created == 1
@@ -144,8 +155,9 @@ async def test_malformed_video_items_counted_as_failed(db_session):
             ],
         )
 
-    summary = await ingestion_service.ingest_source(
-        db_session, source.id, provider=_instagram_provider(handler)
+    job = await _make_job(db_session, source.id)
+    summary = await ingestion_service.execute_ingestion(
+        db_session, source.id, job.id, provider=_instagram_provider(handler)
     )
 
     assert summary.discovered == 3
@@ -159,9 +171,10 @@ async def test_account_ineligible_propagates_as_422(db_session):
     def handler(request: httpx.Request) -> httpx.Response:
         return _profile_response("acmehandle", [], is_private=True)
 
+    job = await _make_job(db_session, source.id)
     with pytest.raises(HTTPException) as exc_info:
-        await ingestion_service.ingest_source(
-            db_session, source.id, provider=_instagram_provider(handler)
+        await ingestion_service.execute_ingestion(
+            db_session, source.id, job.id, provider=_instagram_provider(handler)
         )
     assert exc_info.value.status_code == 422
 
@@ -172,9 +185,10 @@ async def test_scraper_network_failure_propagates_as_503(db_session):
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused", request=request)
 
+    job = await _make_job(db_session, source.id)
     with pytest.raises(HTTPException) as exc_info:
-        await ingestion_service.ingest_source(
-            db_session, source.id, provider=_instagram_provider(handler)
+        await ingestion_service.execute_ingestion(
+            db_session, source.id, job.id, provider=_instagram_provider(handler)
         )
     assert exc_info.value.status_code == 503
 
@@ -196,7 +210,8 @@ async def test_default_provider_uses_scraping_without_requiring_credentials(db_s
     monkeypatch.setattr(scraping_client_module.httpx, "AsyncClient", fake_async_client)
 
     source = await _make_instagram_source(db_session)
-    summary = await ingestion_service.ingest_source(db_session, source.id)
+    job = await _make_job(db_session, source.id)
+    summary = await ingestion_service.execute_ingestion(db_session, source.id, job.id)
 
     assert summary.created == 1
 
@@ -207,8 +222,9 @@ async def test_ingestion_summary_matches_response_schema(db_session):
     def handler(request: httpx.Request) -> httpx.Response:
         return _profile_response("acmehandle", [{"id": "1", "__typename": "GraphVideo", "shortcode": "p1"}])
 
-    summary = await ingestion_service.ingest_source(
-        db_session, source.id, provider=_instagram_provider(handler)
+    job = await _make_job(db_session, source.id)
+    summary = await ingestion_service.execute_ingestion(
+        db_session, source.id, job.id, provider=_instagram_provider(handler)
     )
 
     payload = summary.model_dump(mode="json")

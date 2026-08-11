@@ -35,6 +35,7 @@ from app.providers.social.base import (
 )
 from app.providers.social.registry import get_provider
 from app.repositories import processing_job_repository, video_repository
+from app.services.job_staleness import is_stale
 from app.storage import local_storage
 from app.workers.celery_app import celery_app
 
@@ -63,8 +64,30 @@ async def enqueue_download(db: AsyncSession, video_id: uuid.UUID) -> Video:
         # Idempotent: never silently re-fetch/overwrite a file we already have.
         return video
     if video.status in _IN_FLIGHT_STATUSES:
-        # Already queued or being downloaded -- don't enqueue a duplicate job.
-        return video
+        # Genuinely in flight in the overwhelming majority of cases -- but
+        # confirm against the actual DOWNLOAD job rather than trusting the
+        # video status blindly, since a crashed worker leaves the video
+        # stuck QUEUED/DOWNLOADING forever with no job ever reaching a
+        # terminal state. If no job is found (e.g. some historical/test
+        # data with a bare status and no job row), preserve the original,
+        # unconditional short-circuit exactly.
+        active_job = await processing_job_repository.get_active_for_video(
+            db, video.id, job_type=ProcessingJobType.DOWNLOAD
+        )
+        threshold = get_settings().stale_job_threshold_seconds
+        if active_job is None or not is_stale(active_job, threshold_seconds=threshold):
+            return video
+        # The worker that picked this job up most likely crashed --
+        # reclaim both the job and the video (FAILED) instead of leaving
+        # this video permanently stuck, unable to ever be re-queued.
+        # Falls through to enqueue a fresh job below.
+        await processing_job_repository.mark_failed(
+            db,
+            active_job,
+            f"Job timed out after {threshold}s with no progress "
+            "(worker likely crashed) -- marked failed to allow retry.",
+        )
+        video = await video_repository.update_status(db, video, VideoStatus.FAILED)
 
     job = await processing_job_repository.create(
         db, video_id=video.id, job_type=ProcessingJobType.DOWNLOAD
@@ -109,33 +132,53 @@ async def execute_download(
     # `video.source` after a later db.refresh(video) below.
     source = video.source
 
-    active_provider = provider or get_provider(source.platform)
-    root = storage_root if storage_root is not None else get_settings().storage_path
-
-    await processing_job_repository.mark_running(db, job)
-    video = await video_repository.update_status(db, video, VideoStatus.DOWNLOADING)
-
+    # From here on, `video` and `job` are both guaranteed to exist, so any
+    # unexpected exception -- not just the ones already mapped below --
+    # can and must mark them FAILED rather than leaving the job stuck
+    # RUNNING forever with no error_message and no visibility outside
+    # worker logs.
     try:
-        download_url = await active_provider.get_video_download_url(
-            source, video.external_id, video.source_url
-        )
-        dest_path, checksum, size = await _fetch_and_store(
-            download_url,
-            video_id=video.id,
-            source=source,
-            storage_root=root,
-            http_client=http_client,
-        )
-    except ProviderError as exc:
-        await video_repository.update_status(db, video, VideoStatus.FAILED)
-        await processing_job_repository.mark_failed(db, job, str(exc))
-        raise _map_provider_error(exc) from exc
+        active_provider = provider or get_provider(source.platform)
+        root = storage_root if storage_root is not None else get_settings().storage_path
 
-    video = await video_repository.update_download_result(
-        db, video, local_path=str(dest_path), checksum=checksum, file_size_bytes=size
-    )
-    await processing_job_repository.mark_completed(db, job)
-    return video
+        await processing_job_repository.mark_running(db, job)
+        video = await video_repository.update_status(db, video, VideoStatus.DOWNLOADING)
+
+        try:
+            download_url = await active_provider.get_video_download_url(
+                source, video.external_id, video.source_url
+            )
+            dest_path, checksum, size = await _fetch_and_store(
+                download_url,
+                video_id=video.id,
+                source=source,
+                storage_root=root,
+                http_client=http_client,
+            )
+        except ProviderError as exc:
+            await video_repository.update_status(db, video, VideoStatus.FAILED)
+            await processing_job_repository.mark_failed(db, job, str(exc))
+            raise _map_provider_error(exc) from exc
+
+        video = await video_repository.update_download_result(
+            db, video, local_path=str(dest_path), checksum=checksum, file_size_bytes=size
+        )
+        await processing_job_repository.mark_completed(db, job)
+        return video
+    except HTTPException:
+        # Already mapped and the video/job already marked FAILED by the
+        # inner handler above -- nothing more to do here.
+        raise
+    except Exception as exc:
+        try:
+            await video_repository.update_status(db, video, VideoStatus.FAILED)
+            await processing_job_repository.mark_failed(db, job, f"Unexpected error: {exc}")
+        except Exception:
+            # Best-effort: if we can't even persist the failure (e.g. the
+            # DB connection itself is the problem), don't let that second
+            # failure replace/hide the original `exc` in what propagates.
+            pass
+        raise
 
 
 async def _fetch_and_store(

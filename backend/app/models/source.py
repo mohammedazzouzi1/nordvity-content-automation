@@ -12,6 +12,7 @@ from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 from app.models.enums import Platform, platform_enum
 
 if TYPE_CHECKING:
+    from app.models.ingestion_job import IngestionJob
     from app.models.partner import Partner
     from app.models.video import Video
 
@@ -36,5 +37,8 @@ class Source(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     partner: Mapped["Partner"] = relationship(back_populates="sources")
     videos: Mapped[list["Video"]] = relationship(
+        back_populates="source", lazy="selectin"
+    )
+    ingestion_jobs: Mapped[list["IngestionJob"]] = relationship(
         back_populates="source", lazy="selectin"
     )

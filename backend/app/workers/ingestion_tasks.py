@@ -1,11 +1,10 @@
-"""Celery task wrapping the ingestion service.
+"""Celery task that actually performs a source ingestion run.
 
-Not wired into any endpoint yet — `POST /api/v1/sources/{id}/ingest` still
-runs ingestion synchronously within the request, since building a job
-tracking/status system is out of scope for this milestone. This task is
-the extension point for running ingestion asynchronously (e.g. from a
-future scheduler), added now only because Celery/Redis infrastructure
-already exists from Milestone 2.
+Enqueued by `ingestion_service.enqueue_ingestion` via `celery_app.send_task`
+(by task name -- not imported/called directly from there, which would
+create a circular import since this module imports `ingestion_service` to
+do the real work). Already registered on the real worker via
+`celery_app.py`'s `include` list.
 """
 import asyncio
 import uuid
@@ -17,10 +16,12 @@ from app.workers.celery_app import celery_app
 
 
 @celery_app.task(name="app.workers.ingest_source")
-def ingest_source_task(source_id: str) -> dict[str, Any]:
+def ingest_source_task(source_id: str, job_id: str) -> dict[str, Any]:
     async def _run() -> dict[str, Any]:
         async with async_session_factory() as db:
-            summary = await ingestion_service.ingest_source(db, uuid.UUID(source_id))
+            summary = await ingestion_service.execute_ingestion(
+                db, uuid.UUID(source_id), uuid.UUID(job_id)
+            )
             return summary.model_dump(mode="json")
 
     return asyncio.run(_run())

@@ -103,7 +103,7 @@ async def db_session():
             await conn.execute(
                 text(
                     "TRUNCATE TABLE partners, sources, videos, processing_jobs, "
-                    "publications RESTART IDENTITY CASCADE"
+                    "publications, ingestion_jobs, ai_evaluations RESTART IDENTITY CASCADE"
                 )
             )
         await engine.dispose()

@@ -1,4 +1,6 @@
-"""Tests for the Celery ingestion task (extension point, not wired to the API).
+"""Tests for the Celery ingestion task (registered on the real worker via
+celery_app.py's `include` list; enqueued by ingestion_service.enqueue_ingestion
+via `celery_app.send_task`, not exercised here).
 
 Plain sync tests: the task itself calls `asyncio.run()` internally, which
 cannot be called from within an already-running event loop, so this avoids
@@ -10,7 +12,8 @@ import pytest
 from fastapi import HTTPException
 
 from app.db.session import async_session_factory, engine as app_engine
-from app.models.enums import Platform
+from app.models.enums import Platform, ProcessingJobStatus
+from app.models.ingestion_job import IngestionJob
 from app.models.partner import Partner
 from app.models.source import Source
 from app.workers.celery_app import celery_app
@@ -22,7 +25,7 @@ def test_ingest_source_task_is_registered():
 
 
 def test_ingest_source_task_delegates_to_ingestion_service():
-    async def _setup() -> str:
+    async def _setup() -> tuple[str, str]:
         async with async_session_factory() as db:
             partner = Partner(name="Celery Task Test Partner")
             db.add(partner)
@@ -35,9 +38,14 @@ def test_ingest_source_task_delegates_to_ingestion_service():
             )
             db.add(source)
             await db.commit()
-            return str(source.id)
 
-    source_id = asyncio.run(_setup())
+            job = IngestionJob(source_id=source.id, status=ProcessingJobStatus.PENDING)
+            db.add(job)
+            await db.commit()
+
+            return str(source.id), str(job.id)
+
+    source_id, job_id = asyncio.run(_setup())
     # `_setup()`'s connection is bound to the loop `asyncio.run()` just
     # closed; dispose it so the task's own `asyncio.run()` call (a fresh
     # loop) doesn't try to reuse a pooled connection tied to a dead loop.
@@ -46,7 +54,7 @@ def test_ingest_source_task_delegates_to_ingestion_service():
         # No real TikTok integration exists yet, so the task must surface
         # the same controlled error the API does, not fake data.
         with pytest.raises(HTTPException) as exc_info:
-            ingest_source_task.run(source_id)
+            ingest_source_task.run(source_id, job_id)
         assert exc_info.value.status_code == 501
     finally:
         asyncio.run(app_engine.dispose())

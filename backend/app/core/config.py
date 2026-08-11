@@ -83,6 +83,34 @@ class Settings(BaseSettings):
     transform_crf: int = 23
     transform_timeout_seconds: float = 600.0
 
+    # Symmetric key encrypting every stored SocialAccount OAuth access/
+    # refresh token at rest (see app/core/crypto.py, app/models/
+    # social_account.py). Required before any destination account can be
+    # connected -- generate with:
+    # python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    credentials_encryption_key: str | None = None
+
+    # Destination-account OAuth app credentials (see
+    # app/providers/destinations/). These identify *our application* to
+    # each platform -- obtained by registering a real app in that
+    # platform's developer console, out-of-band; this codebase does not
+    # and cannot create one itself. Instagram and Facebook share one Meta
+    # app (both are Meta Graph API surfaces registered under Facebook
+    # Login for Business); TikTok is entirely separate.
+    meta_app_id: str | None = None
+    meta_app_secret: str | None = None
+    # Must exactly match a Valid OAuth Redirect URI configured in the Meta
+    # app's Facebook Login for Business product settings.
+    meta_oauth_redirect_uri: str | None = None
+
+    tiktok_client_key: str | None = None
+    tiktok_client_secret: str | None = None
+    # TikTok rejects localhost/127.0.0.1/*.local redirect URIs outright --
+    # must be a real HTTPS URL registered in the TikTok Developer Portal,
+    # even for local development (a tunnel like ngrok is the usual
+    # workaround).
+    tiktok_oauth_redirect_uri: str | None = None
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

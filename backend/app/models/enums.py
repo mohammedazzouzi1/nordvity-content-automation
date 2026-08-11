@@ -71,6 +71,25 @@ class PublicationStatus(str, enum.Enum):
     FAILED = "failed"
 
 
+class SocialAccountStatus(str, enum.Enum):
+    """Connection health of a destination SocialAccount, distinct from
+    Video/Publication pipeline statuses -- this tracks whether the stored
+    OAuth credential itself is usable right now."""
+
+    CONNECTED = "connected"
+    # The provider's own access token expired and no valid refresh_token
+    # was available (or refresh itself failed) -- needs the operator to
+    # reconnect via the OAuth flow again.
+    EXPIRED = "expired"
+    # The platform rejected the credential outright (revoked, permissions
+    # changed, account suspended, etc.) -- distinct from EXPIRED, which is
+    # the expected/recoverable-by-refresh case.
+    ERROR = "error"
+    # Operator-initiated disconnect. Row is kept (not deleted) as a
+    # historical record of what was once connected.
+    DISCONNECTED = "disconnected"
+
+
 def _values(enum_cls: type[enum.Enum]) -> list[str]:
     return [member.value for member in enum_cls]
 
@@ -102,6 +121,12 @@ publication_status_enum = SqlEnum(
 ai_decision_enum = SqlEnum(
     AIDecision,
     name="ai_decision",
+    native_enum=True,
+    values_callable=_values,
+)
+social_account_status_enum = SqlEnum(
+    SocialAccountStatus,
+    name="social_account_status",
     native_enum=True,
     values_callable=_values,
 )

@@ -43,6 +43,12 @@ TEST_DATABASE_URL = _as_test_database_url(
 # Must be set before any `app.*` module is imported, so app.core.config.get_settings()
 # (cached on first call) picks up the test database rather than the dev one.
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+# Fixed test-only Fernet key so social_account_repository's encrypt/decrypt
+# calls work by default across the suite -- individual tests that need to
+# exercise the "no key configured" failure path monkeypatch this back to
+# None (see test_crypto.py) rather than every other test needing to set it
+# itself.
+os.environ.setdefault("CREDENTIALS_ENCRYPTION_KEY", "1oxQj9leUyudYbx38BC50CQA2K3wr23hnSSC3ObpGjw=")
 
 
 async def _ensure_test_database_exists() -> None:
@@ -103,7 +109,8 @@ async def db_session():
             await conn.execute(
                 text(
                     "TRUNCATE TABLE partners, sources, videos, processing_jobs, "
-                    "publications, ingestion_jobs, ai_evaluations RESTART IDENTITY CASCADE"
+                    "publications, ingestion_jobs, ai_evaluations, social_accounts "
+                    "RESTART IDENTITY CASCADE"
                 )
             )
         await engine.dispose()
